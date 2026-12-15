@@ -18,6 +18,7 @@ const { PrAuditTracking } = require('./pr-audit-tracking');
 const { createRemoteCiStore } = require('./remote-ci-store');
 const { createGithubCli } = require('./github-cli');
 const { createCiWatchManager } = require('./ci-watch-manager');
+const { createCiWatchStore } = require('./ci-watch-store');
 const { validWatchRef, error: ciWatchError } = require('./ci-watch-state');
 const { isResolvedModelBinding } = require('./model-profiles');
 
@@ -74,10 +75,16 @@ function createEngineeringIpcHandlers(options = {}) {
   const remoteOwners = new Map();
 
   function getCiWatches() {
-    if (!ciWatches) ciWatches = options.ciWatchManager || createCiWatchManager({
-      githubCli: options.githubCli,
-      onEvent: (event) => options.onCiWatchEvent?.(event, [...(projectOwners.get(event.projectKey) || [])]),
-    });
+    if (!ciWatches) {
+      const store = options.ciWatchStore || (options.userDataPath && options.safeStorage
+        ? createCiWatchStore({ userDataPath: options.userDataPath, safeStorage: options.safeStorage })
+        : null);
+      ciWatches = options.ciWatchManager || createCiWatchManager({
+        githubCli: options.githubCli,
+        store,
+        onEvent: (event) => options.onCiWatchEvent?.(event, [...(projectOwners.get(event.projectKey) || [])]),
+      });
+    }
     return ciWatches;
   }
 
@@ -936,6 +943,7 @@ function createEngineeringIpcHandlers(options = {}) {
     },
     indexes,
     get verification() { return verification; },
+    get ciWatches() { return getCiWatches(); },
     get workflowManager() { return workflows; },
     get repairManager() { return repairs; },
     get prAuditRepairManager() { return prAuditRepairs; },

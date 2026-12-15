@@ -8,7 +8,7 @@ QQ 2007 风格的 **Codex 聊天客户端**（Windows / Electron）。
 - **多会话**：任务 / 项目 / 好友，localStorage 持久化
 - **工具栏 / 侧栏**：新建任务、已安排、插件、站点、拉取请求、聊天
 - **搜索**过滤会话与项目
-- **表情 / 图片 / 附件**（含粘贴图片）
+- **表情 / 受控文本附件 / 静态 PNG、JPEG 图片**：文件选择、确认后的拖放与项目 `@` 引用；图片发送前须查看实际 PNG 并确认目标，暂不支持剪贴板 bitmap、远程图片 URL 或其他图像格式
 - **斜杠命令**：`/help` `/clear` `/mode` `/new 标题`
 - AI：**显式本地模拟** 或三协议 **API 模式**（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages），支持模型与 AI 助手配置
 - **Phase A Agent 核心**：权限三档、内联审批、grep/glob/search_replace、流式正文 + 工具轨迹
@@ -965,4 +965,4 @@ D18 或 D20 的 PR 更新核对成功后，在结果卡、修复详情或 PR 的
 
 覆盖基础断点、Plan/消息、附件/多模态、隔离/PTY/后台任务、会话恢复、语义检索、多 Agent、MCP/Skills、调度、PR/CI、真实插件与市场、自动修复、桌面生命周期、同步和通信。每个阶段都包含前置条件、具体交付与验收标准；隐藏或标记演示只算止血，不算功能完成。
 
-**E4 相关代码已实施，离线专项 691/691 和实际 Electron fixture 14 项检查通过；E5–E27 仍仅完成规划。** E1–E3 的阶段状态见总规划，E4 的完整回归、跳过与真实端点边界见 [E4 实现与验证记录](<docs/superpowers/plans/2026-10-30-e4-implementation-verification.md>)。真实模型端点尚未获准测试，不能用离线 fixture 代替正式能力验收。
+**E4、E5、E6 相关代码已实施；E7–E27 仍为后续规划。** E1–E3 状态见总规划。分层测试、完整回归及未关闭项分别见 [E4 记录](<docs/superpowers/plans/2026-10-30-e4-implementation-verification.md>)、[E5 记录](<docs/superpowers/plans/2026-11-03-e5-implementation-verification.md>)和 [E6 图片多模态记录](<docs/superpowers/plans/2026-11-10-e6-implementation-verification.md>)。E6 已验证真实 Windows 解码及实际 Electron 三协议离线发送；需显式声明视觉能力，并逐次查看/确认规范化 PNG。最多 4 图、PNG 总计 2 MiB、每图最多 4096×4096 且不超过 4,194,304 像素，不自动缩小。真实模型视觉端点尚未获准测试，原生故障注入和完整 UI 等验收仍未全部关闭，不能以离线 fixture 宣称 E6 阶段完成。

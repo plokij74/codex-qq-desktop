@@ -8,8 +8,18 @@ const {
   LIMITS, attachmentError, sanitizeName, publicAttachmentRef, assertFields,
   checkedInteger, canonicalBase64Length, parseBoundedJson, createAttachmentBudget,
 } = require('./attachment-contract');
+const { IMAGE_LIMITS, validateNormalizedPng } = require('./image-contract');
+const { E7_LIMITS, E7_MEDIA_KINDS, E7_FORMATS, normalizeProvenance } = require('./document-contract');
 
-const VERSION = 1;
+const OUTER_VERSION = 1;
+const TEXT_VERSION = 1;
+const IMAGE_VERSION = 2;
+const E7_VERSION = 3;
+const MANIFEST_V1 = 1;
+const MANIFEST_V2 = 2;
+const MANIFEST_V3 = 3;
+const BACKUP_LOCATOR = 'manifest.v1.backup.enc.json';
+const BACKUP_V2_LOCATOR = 'manifest.v2.backup.enc.json';
 const NS = /^ans_[a-f0-9]{32}$/;
 const ID = /^att_[a-f0-9]{32}$/;
 const BLOB = /^blob_[a-f0-9]{32}$/;
@@ -18,12 +28,20 @@ const TEMP = /^\.stage-[a-f0-9]{32}\.enc\.json$/;
 const HASH = /^[a-f0-9]{64}$/;
 const OPAQUE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const ENVELOPE_FIELDS = ['formatVersion', 'cipher', 'payload'];
-const BLOB_FIELDS = ['formatVersion', 'profileNamespace', 'blobId', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'rawBytesBase64'];
+const TEXT_BLOB_FIELDS = ['formatVersion', 'profileNamespace', 'blobId', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'rawBytesBase64'];
+const IMAGE_BLOB_FIELDS = ['formatVersion', 'profileNamespace', 'blobId', 'mediaKind', 'mimeType', 'rawDigest', 'rawByteLength', 'image', 'normalizationVersion', 'rawBytesBase64'];
+const E7_BLOB_FIELDS = ['formatVersion', 'profileNamespace', 'blobId', 'mediaKind', 'format', 'mimeType', 'rawDigest', 'rawByteLength', 'parserVersion', 'provenance', 'rawBytesBase64'];
 const MANIFEST_FIELDS = ['formatVersion', 'profileNamespace', 'namespaces', 'blobs', 'records'];
 const NAMESPACE_FIELDS = ['namespaceRef', 'sessionId', 'createdAt', 'lastAccessAt', 'draftRevision', 'messageRevision'];
-const BLOB_META_FIELDS = ['blobId', 'locator', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'packageBytes'];
+const TEXT_BLOB_META_FIELDS = ['blobId', 'locator', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'packageBytes'];
+const IMAGE_BLOB_META_FIELDS = ['blobId', 'locator', 'mediaKind', 'mimeType', 'rawDigest', 'rawByteLength', 'image', 'normalizationVersion', 'packageBytes'];
+const E7_BLOB_META_FIELDS = ['blobId', 'locator', 'mediaKind', 'format', 'mimeType', 'rawDigest', 'rawByteLength', 'parserVersion', 'provenance', 'packageBytes'];
 const CAPTURE_FIELDS = ['name', 'mimeType', 'sourceKind', 'rawBytes', 'rawDigest', 'decodeVersion', 'extractVersion', 'extractedChars', 'selectedChars', 'sourceInfo', 'selectedAt'];
-const ROW_FIELDS = ['recordVersion', 'attachmentId', 'profileNamespace', 'logicalSessionId', 'sessionNamespaceRef', 'blobKey', 'name', 'mimeType', 'sourceKind', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'extractedChars', 'selectedChars', 'sourceInfo', 'selectedAt', 'createdAt', 'lastAccessAt', 'expiresAt', 'refGeneration', 'draftLinked', 'messageLinked', 'status', 'storageMode'];
+const IMAGE_CAPTURE_FIELDS = ['mediaKind', 'name', 'mimeType', 'sourceKind', 'rawBytes', 'rawDigest', 'sourceDigest', 'sourceByteLength', 'sourceMimeType', 'image', 'normalizationVersion', 'sourceInfo', 'selectedAt'];
+const E7_CAPTURE_FIELDS = ['mediaKind', 'format', 'name', 'mimeType', 'sourceKind', 'rawBytes', 'rawDigest', 'sourceDigest', 'sourceByteLength', 'sourceMimeType', 'parserVersion', 'provenance', 'extractedChars', 'selectedChars', 'sourceInfo', 'selectedAt'];
+const TEXT_ROW_FIELDS = ['recordVersion', 'attachmentId', 'profileNamespace', 'logicalSessionId', 'sessionNamespaceRef', 'blobKey', 'name', 'mimeType', 'sourceKind', 'rawDigest', 'rawByteLength', 'decodeVersion', 'extractVersion', 'extractedChars', 'selectedChars', 'sourceInfo', 'selectedAt', 'createdAt', 'lastAccessAt', 'expiresAt', 'refGeneration', 'draftLinked', 'messageLinked', 'status', 'storageMode'];
+const IMAGE_ROW_FIELDS = ['recordVersion', 'attachmentId', 'profileNamespace', 'logicalSessionId', 'sessionNamespaceRef', 'blobKey', 'mediaKind', 'name', 'mimeType', 'sourceKind', 'rawDigest', 'rawByteLength', 'sourceDigest', 'sourceByteLength', 'sourceMimeType', 'image', 'normalizationVersion', 'sourceInfo', 'selectedAt', 'createdAt', 'lastAccessAt', 'expiresAt', 'refGeneration', 'draftLinked', 'messageLinked', 'status', 'storageMode'];
+const E7_ROW_FIELDS = ['recordVersion', 'attachmentId', 'profileNamespace', 'logicalSessionId', 'sessionNamespaceRef', 'blobKey', 'mediaKind', 'format', 'name', 'mimeType', 'sourceKind', 'rawDigest', 'rawByteLength', 'sourceDigest', 'sourceByteLength', 'sourceMimeType', 'parserVersion', 'provenance', 'extractedChars', 'selectedChars', 'sourceInfo', 'selectedAt', 'createdAt', 'lastAccessAt', 'expiresAt', 'refGeneration', 'draftLinked', 'messageLinked', 'status', 'storageMode'];
 const nativeAdapters = new WeakMap();
 const sharedBudget = createAttachmentBudget();
 const hash = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -109,7 +127,37 @@ function text(value, max = 128) {
   return value;
 }
 function opaque(value) { if (typeof value !== 'string' || !OPAQUE.test(value)) throw error('ATTACHMENT_REFERENCE_INVALID'); return value; }
-function version(value) { if (value !== VERSION) throw error('ATTACHMENT_CORRUPT'); return value; }
+function version(value, expected = TEXT_VERSION) { if (value !== expected) throw error('ATTACHMENT_CORRUPT'); return value; }
+const isImage = value => value.mediaKind === 'image';
+const isE7 = value => E7_MEDIA_KINDS.includes(value?.mediaKind);
+const rowFields = value => isImage(value) ? IMAGE_ROW_FIELDS : isE7(value) ? E7_ROW_FIELDS : TEXT_ROW_FIELDS;
+const blobFields = value => isImage(value) ? IMAGE_BLOB_META_FIELDS : isE7(value) ? E7_BLOB_META_FIELDS : TEXT_BLOB_META_FIELDS;
+const blobRecordVersion = value => isImage(value) ? IMAGE_VERSION : isE7(value) ? E7_VERSION : TEXT_VERSION;
+const mediaFields = value => isImage(value)
+  ? { mediaKind: 'image', mimeType: 'image/png', image: clone(value.image), normalizationVersion: value.normalizationVersion }
+  : isE7(value)
+    ? { mediaKind: value.mediaKind, format: value.format, mimeType: value.mimeType || 'text/plain', parserVersion: value.parserVersion ?? E7_LIMITS.PARSER_VERSION, provenance: normalizeProvenance(value.provenance || {}) }
+    : { decodeVersion: value.decodeVersion ?? TEXT_VERSION, extractVersion: value.extractVersion ?? TEXT_VERSION };
+function validateE7Metadata(value) {
+  if (!E7_MEDIA_KINDS.includes(value.mediaKind) || !E7_FORMATS.includes(value.format)) throw error('ATTACHMENT_CORRUPT');
+  version(value.parserVersion, E7_LIMITS.PARSER_VERSION);
+  if (!value.provenance || typeof value.provenance !== 'object' || Array.isArray(value.provenance)) throw error('ATTACHMENT_CORRUPT');
+}
+function validateImageMetadata(value) {
+  if (value.mediaKind !== 'image' || value.mimeType !== 'image/png') throw error('ATTACHMENT_CORRUPT');
+  version(value.normalizationVersion, IMAGE_LIMITS.NORMALIZATION_VERSION);
+  assertFields(value.image, ['width', 'height', 'normalizedByteLength']);
+  const { width, height, normalizedByteLength } = value.image;
+  if (!Number.isSafeInteger(width) || width < 1 || width > IMAGE_LIMITS.MAX_WIDTH || !Number.isSafeInteger(height) || height < 1 || height > IMAGE_LIMITS.MAX_HEIGHT || width * height > IMAGE_LIMITS.MAX_PIXELS) throw error('ATTACHMENT_IMAGE_DIMENSIONS');
+  integer(normalizedByteLength, IMAGE_LIMITS.MAX_PNG_BYTES);
+  if (!normalizedByteLength || normalizedByteLength !== value.rawByteLength) throw error('ATTACHMENT_CORRUPT');
+}
+function sameBlobContent(a, b) {
+  return a.rawDigest === b.rawDigest && a.rawByteLength === b.rawByteLength && isImage(a) === isImage(b) && isE7(a) === isE7(b) &&
+    (isImage(a) ? a.mimeType === b.mimeType && a.normalizationVersion === b.normalizationVersion && sameData(a.image, b.image)
+      : isE7(a) ? a.mediaKind === b.mediaKind && a.format === b.format && a.parserVersion === b.parserVersion && sameData(a.provenance, b.provenance)
+        : a.decodeVersion === b.decodeVersion && a.extractVersion === b.extractVersion);
+}
 function digest(value) { if (typeof value !== 'string' || !HASH.test(value)) throw error('ATTACHMENT_CORRUPT'); return value; }
 function id(value, regex) { if (typeof value !== 'string' || !regex.test(value)) throw error('ATTACHMENT_CORRUPT'); return value; }
 function boolean(value) { if (typeof value !== 'boolean') throw error('ATTACHMENT_CORRUPT'); return value; }
@@ -165,9 +213,14 @@ function cleanIdentity(value) {
 }
 function cleanSourceInfo(value, sourceKind) {
   if (value == null) return null;
-  if (sourceKind === 'user_upload') {
-    assertFields(value, ['sourceIdentity', 'selectedAt']);
-    return { ...(value.sourceIdentity ? { sourceIdentity: cleanIdentity(value.sourceIdentity) } : {}), ...(value.selectedAt !== undefined ? { selectedAt: integer(value.selectedAt) } : {}) };
+  if (sourceKind === 'user_upload' || sourceKind === 'archive_extract') {
+    assertFields(value, ['sourceIdentity', 'selectedAt', 'containerAttachmentId', 'entryPath']);
+    return {
+      ...(value.sourceIdentity ? { sourceIdentity: cleanIdentity(value.sourceIdentity) } : {}),
+      ...(value.selectedAt !== undefined ? { selectedAt: integer(value.selectedAt) } : {}),
+      ...(value.containerAttachmentId !== undefined ? { containerAttachmentId: id(value.containerAttachmentId, ID) } : {}),
+      ...(value.entryPath !== undefined ? { entryPath: text(value.entryPath, 512) } : {}),
+    };
   }
   assertFields(value, ['projectId', 'relativePath', 'range', 'rootIdentity', 'sourceIdentity', 'ancestorIdentities', 'grantGeneration']);
   const result = {};
@@ -197,7 +250,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
   let bounds = safeBounds(safeStorage);
   let mode = bounds ? 'encrypted' : 'memory';
   let initialized = false, closed = false, closing = null, scope = null;
-  let manifestFile = null, manifestIdentity = null, manifestBytes = 0, manifestTrusted = false;
+  let manifestFile = null, manifestIdentity = null, manifestBytes = 0, manifestTrusted = false, manifestVersion = 0;
   let diskBytes = 0, diskReserved = 0, dirty = false, epoch = 0;
   let unavailableReason = bounds ? null : 'ATTACHMENT_STORAGE_UNAVAILABLE';
   let retryableFailures = 0, clearRequested = false;
@@ -207,7 +260,9 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
   const clock = () => integer(Math.floor(now()), Number.MAX_SAFE_INTEGER, 'ATTACHMENT_STORAGE_UNAVAILABLE');
   const assertOpen = (signal) => { if (closed) throw error('ABORTED'); abort(signal); };
   const checkReady = () => { assertOpen(); if (!initialized) throw error('ATTACHMENT_STORAGE_UNAVAILABLE'); };
-  const key = (rawDigest, decodeVersion, extractVersion) => `${rawDigest}:${decodeVersion}:${extractVersion}`;
+  const key = (value) => isImage(value)
+    ? `image:${value.normalizationVersion}:${value.rawDigest}`
+    : `text:${value.decodeVersion}:${value.extractVersion}:${value.rawDigest}`;
   function namespaceRef(locator) { const ref = typeof locator === 'string' ? locator : locator?.namespaceRef; if (typeof ref !== 'string' || !NS.test(ref)) throw error('ATTACHMENT_REFERENCE_INVALID'); return ref; }
   function namespaceFor(locator, sessionId) {
     checkReady();
@@ -216,7 +271,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
     return ns;
   }
   function nsSnapshot(ns) { return Object.freeze({ namespaceRef: ns.namespaceRef, sessionId: ns.sessionId, storageMode: mode === 'encrypted' && ns.durable ? 'encrypted' : 'memory' }); }
-  function rowSnapshot(row) { const result = {}; for (const field of ROW_FIELDS) result[field] = row[field]; return clone(result); }
+  function rowSnapshot(row) { const result = {}; for (const field of rowFields(row)) result[field] = row[field]; return clone(result); }
   function authoritative(idValue, locator, { ready = false } = {}) {
     const ns = namespaceFor(locator), row = records.get(idValue);
     if (typeof idValue !== 'string' || !ID.test(idValue) || !row || row.sessionNamespaceRef !== ns.namespaceRef || row.logicalSessionId !== ns.sessionId || (ready && row.status !== 'ready')) throw error('ATTACHMENT_REFERENCE_INVALID');
@@ -247,7 +302,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
   function manage(kind, locator, identity) {
     const file = reader.createManagedFile(scope, { kind, ...(locator ? { locator } : {}), ...(identity ? { expectedIdentity: identity } : {}) });
     const actual = reader.managedLocator(file);
-    if ((kind === 'manifest' && actual !== 'manifest.enc.json') || (kind === 'blob' && (!LOCATOR.test(actual) || (locator && actual !== locator))) || (kind === 'temporary' && (!TEMP.test(actual) || actual !== locator))) throw error('ATTACHMENT_READ_DENIED');
+    if (!['manifest', 'backup', 'blob', 'temporary'].includes(kind) || (kind === 'manifest' && actual !== 'manifest.enc.json') || (kind === 'backup' && actual !== BACKUP_LOCATOR && actual !== BACKUP_V2_LOCATOR) || (kind === 'blob' && (!LOCATOR.test(actual) || (locator && actual !== locator))) || (kind === 'temporary' && (!TEMP.test(actual) || actual !== locator))) throw error('ATTACHMENT_READ_DENIED');
     return file;
   }
   function reserveDisk(bytes) {
@@ -280,7 +335,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
       if (Buffer.byteLength(outerText, 'utf8') !== bytes.length || outerText.includes('\ufffd')) throw error('ATTACHMENT_CORRUPT');
       outerHold = parseWork(outerText, LIMITS.MAX_BLOB_PACKAGE_BYTES, work); outer = outerHold.value;
       outerText = null; release(textHold); textHold = null;
-      assertFields(outer, ENVELOPE_FIELDS); version(outer.formatVersion);
+      assertFields(outer, ENVELOPE_FIELDS); version(outer.formatVersion, OUTER_VERSION);
       if (outer.cipher !== 'electron-safeStorage') throw error('ATTACHMENT_CORRUPT');
       const predicted = canonicalBase64Length(outer.payload, LIMITS.MAX_BLOB_CIPHER_BYTES);
       const plainMax = integer(bounds.decryptMaxBytes(predicted), LIMITS.MAX_ATTACHMENT_WORK_BYTES);
@@ -307,17 +362,21 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
         transferred = true;
         return { value: parsed, release() { parsed = null; parsedHold.value = null; parsedHold.release(); parsedHold = null; } };
       }
-      assertFields(parsed, BLOB_FIELDS); version(parsed.formatVersion);
+      assertFields(parsed, isImage(parsed) ? IMAGE_BLOB_FIELDS : isE7(parsed) ? E7_BLOB_FIELDS : TEXT_BLOB_FIELDS);
+      version(parsed.formatVersion, blobRecordVersion(parsed));
       if (parsed.profileNamespace !== profileNamespace || parsed.blobId !== expected.blobId ||
-          (!selfValidate && (parsed.rawDigest !== expected.rawDigest || parsed.rawByteLength !== expected.rawByteLength ||
-          parsed.decodeVersion !== expected.decodeVersion || parsed.extractVersion !== expected.extractVersion))) throw error('ATTACHMENT_CORRUPT');
-      digest(parsed.rawDigest); id(parsed.blobId, BLOB); version(parsed.decodeVersion); version(parsed.extractVersion);
+          (!selfValidate && !sameBlobContent(parsed, expected))) throw error('ATTACHMENT_CORRUPT');
+      digest(parsed.rawDigest); id(parsed.blobId, BLOB);
+      if (isImage(parsed)) validateImageMetadata(parsed);
+      else if (isE7(parsed)) validateE7Metadata(parsed);
+      else { version(parsed.decodeVersion); version(parsed.extractVersion); }
       const rawLength = integer(parsed.rawByteLength, LIMITS.MAX_FILE_BYTES);
       if (canonicalBase64Length(parsed.rawBytesBase64, LIMITS.MAX_FILE_BYTES) !== rawLength) throw error('ATTACHMENT_CORRUPT');
       rawHold = retained ? budget.reserveRetained(rawLength) : work.reserve(rawLength);
       raw = Buffer.alloc(rawLength);
       raw.write(parsed.rawBytesBase64, 'base64');
       if (raw.length !== rawLength || hash(raw) !== parsed.rawDigest) throw error('ATTACHMENT_CORRUPT');
+      if (isImage(parsed)) validateNormalizedPng(raw, parsed.image);
       assertOpen(signal);
       parsed = null; parsedHold.value = null; parsedHold.release(); parsedHold = null;
       transferred = true;
@@ -363,7 +422,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
       cipher.fill(0); cipher = null; release(cipherHold); cipherHold = null;
       const outerUpper = payloadChars + 96;
       outerHold = work.reserve(outerUpper * 2);
-      outerText = JSON.stringify({ formatVersion: VERSION, cipher: 'electron-safeStorage', payload });
+      outerText = JSON.stringify({ formatVersion: OUTER_VERSION, cipher: 'electron-safeStorage', payload });
       payload = null; release(payloadHold); payloadHold = null;
       const packageLength = Buffer.byteLength(outerText, 'utf8');
       if (packageLength > LIMITS.MAX_BLOB_PACKAGE_BYTES) throw error('ATTACHMENT_CORRUPT');
@@ -385,7 +444,8 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
   }
 
   function validateManifest(value) {
-    assertFields(value, MANIFEST_FIELDS); version(value.formatVersion);
+    assertFields(value, MANIFEST_FIELDS);
+    if (![MANIFEST_V1, MANIFEST_V2, MANIFEST_V3].includes(value.formatVersion)) throw error('ATTACHMENT_CORRUPT');
     if (value.profileNamespace !== profileNamespace || !Array.isArray(value.namespaces) || !Array.isArray(value.blobs) || !Array.isArray(value.records) ||
         value.records.length > LIMITS.MAX_CACHE_RECORDS || value.blobs.length > LIMITS.MAX_CACHE_RECORDS || value.namespaces.length > LIMITS.MAX_CACHE_RECORDS) throw error('ATTACHMENT_CORRUPT');
     const nsMap = new Map(), blobMap = new Map(), ids = new Set();
@@ -395,23 +455,39 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
       if (nsMap.has(ns.namespaceRef)) throw error('ATTACHMENT_CORRUPT'); nsMap.set(ns.namespaceRef, ns);
     }
     for (const blob of value.blobs) {
-      assertFields(blob, BLOB_META_FIELDS); id(blob.blobId, BLOB); id(blob.locator, LOCATOR); digest(blob.rawDigest);
+      assertFields(blob, blobFields(blob)); id(blob.blobId, BLOB); id(blob.locator, LOCATOR); digest(blob.rawDigest);
       if (blob.locator !== `${blob.blobId.slice(5)}.enc.json`) throw error('ATTACHMENT_CORRUPT');
-      integer(blob.rawByteLength, LIMITS.MAX_FILE_BYTES); integer(blob.packageBytes, LIMITS.MAX_BLOB_PACKAGE_BYTES); version(blob.decodeVersion); version(blob.extractVersion);
+      integer(blob.rawByteLength, LIMITS.MAX_FILE_BYTES); integer(blob.packageBytes, LIMITS.MAX_BLOB_PACKAGE_BYTES);
+      if (isImage(blob)) { if (value.formatVersion < MANIFEST_V2) throw error('ATTACHMENT_CORRUPT'); validateImageMetadata(blob); }
+      else if (isE7(blob)) { version(value.formatVersion, MANIFEST_V3); validateE7Metadata(blob); }
+      else { version(blob.decodeVersion); version(blob.extractVersion); }
       if (blobMap.has(blob.blobId)) throw error('ATTACHMENT_CORRUPT'); blobMap.set(blob.blobId, blob);
     }
     for (const row of value.records) {
-      assertFields(row, ROW_FIELDS); version(row.recordVersion); id(row.attachmentId, ID); id(row.sessionNamespaceRef, NS); id(row.blobKey, BLOB);
+      assertFields(row, rowFields(row)); version(row.recordVersion, blobRecordVersion(row)); id(row.attachmentId, ID); id(row.sessionNamespaceRef, NS); id(row.blobKey, BLOB);
       const ns = nsMap.get(row.sessionNamespaceRef), blob = blobMap.get(row.blobKey);
       if (!ns || ns.sessionId !== row.logicalSessionId || row.profileNamespace !== profileNamespace || ids.has(row.attachmentId) || row.storageMode !== 'encrypted') throw error('ATTACHMENT_CORRUPT');
       ids.add(row.attachmentId);
-      if (!['ready', 'deleted', 'missing'].includes(row.status) || !['user_upload', 'at_project_ref'].includes(row.sourceKind)) throw error('ATTACHMENT_CORRUPT');
-      digest(row.rawDigest); integer(row.rawByteLength, LIMITS.MAX_FILE_BYTES); version(row.decodeVersion); version(row.extractVersion);
-      if (row.status !== 'deleted' && (!blob || blob.rawDigest !== row.rawDigest || blob.rawByteLength !== row.rawByteLength || blob.decodeVersion !== row.decodeVersion || blob.extractVersion !== row.extractVersion)) throw error('ATTACHMENT_CORRUPT');
-      if (blob && (blob.rawDigest !== row.rawDigest || blob.rawByteLength !== row.rawByteLength || blob.decodeVersion !== row.decodeVersion || blob.extractVersion !== row.extractVersion)) throw error('ATTACHMENT_CORRUPT');
+      if (!['ready', 'deleted', 'missing'].includes(row.status) || !['user_upload', 'at_project_ref', 'archive_extract'].includes(row.sourceKind)) throw error('ATTACHMENT_CORRUPT');
+      digest(row.rawDigest); integer(row.rawByteLength, LIMITS.MAX_FILE_BYTES);
+      if ((row.status !== 'deleted' && !blob) || (blob && !sameBlobContent(blob, row))) throw error('ATTACHMENT_CORRUPT');
       const name = text(row.name, 160); if (sanitizeName(name) !== name) throw error('ATTACHMENT_CORRUPT');
-      text(row.mimeType, 128); integer(row.extractedChars, LIMITS.MAX_FILE_BYTES); integer(row.selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
-      if (row.selectedChars > row.extractedChars) throw error('ATTACHMENT_CORRUPT');
+      text(row.mimeType, 128);
+      if (isImage(row)) {
+        if (value.formatVersion < MANIFEST_V2) throw error('ATTACHMENT_CORRUPT'); validateImageMetadata(row); digest(row.sourceDigest);
+        integer(row.sourceByteLength, IMAGE_LIMITS.MAX_SOURCE_BYTES);
+        if (!row.sourceByteLength || !['image/png', 'image/jpeg'].includes(row.sourceMimeType) || row.sourceInfo?.range != null) throw error('ATTACHMENT_CORRUPT');
+      } else if (isE7(row)) {
+        version(value.formatVersion, MANIFEST_V3); validateE7Metadata(row); digest(row.sourceDigest);
+        integer(row.sourceByteLength, E7_LIMITS.MAX_MEDIA_BYTES);
+        text(row.sourceMimeType, 128);
+        integer(row.extractedChars, LIMITS.MAX_FILE_BYTES); integer(row.selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
+        if (row.selectedChars > row.extractedChars) throw error('ATTACHMENT_CORRUPT');
+      } else {
+        version(row.decodeVersion); version(row.extractVersion);
+        integer(row.extractedChars, LIMITS.MAX_FILE_BYTES); integer(row.selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
+        if (row.selectedChars > row.extractedChars) throw error('ATTACHMENT_CORRUPT');
+      }
       cleanSourceInfo(row.sourceInfo, row.sourceKind);
       for (const field of ['selectedAt', 'createdAt', 'lastAccessAt', 'expiresAt', 'refGeneration']) integer(row[field]);
       if (row.refGeneration < 1) throw error('ATTACHMENT_CORRUPT');
@@ -424,11 +500,61 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
     const allRows = [...records.values(), ...extraRows].filter(row => row.storageMode === 'encrypted');
     const allBlobs = [...blobs.values(), ...extraBlobs].filter(blob => blob.durable && !blob.deleted && allRows.some(row => row.blobKey === blob.blobId));
     const nsIds = new Set(allRows.map(row => row.sessionNamespaceRef));
-    return { formatVersion: VERSION, profileNamespace,
+    const formatVersion = (manifestVersion === MANIFEST_V3 || allRows.some(isE7))
+      ? MANIFEST_V3
+      : (manifestVersion === MANIFEST_V2 || allRows.some(isImage) ? MANIFEST_V2 : MANIFEST_V1);
+    return { formatVersion, profileNamespace,
       namespaces: [...namespaces.values()].filter(ns => (ns.durable || durableNs.has(ns.namespaceRef)) && nsIds.has(ns.namespaceRef)).map(ns => { const value = {}; for (const field of NAMESPACE_FIELDS) value[field] = ns[field]; return value; }),
-      blobs: allBlobs.map(blob => { const value = {}; for (const field of BLOB_META_FIELDS) value[field] = blob[field]; return value; }),
+      blobs: allBlobs.map(blob => { const value = {}; for (const field of blobFields(blob)) value[field] = blob[field]; return value; }),
       records: allRows.map(rowSnapshot),
     };
+  }
+  async function ensureManifestBackup(originVersion, backupLocator, work, signal, expectedEpoch) {
+    // Copy only the identity-pinned, fully validated encrypted original. Never
+    // re-encrypt it, restore it automatically, or overwrite an existing backup.
+    let original, decoded, backupRead, backupDecoded, diskHold;
+    try {
+      original = await managedRead(manifestFile, work, signal);
+      if (original.bytes.length !== manifestBytes) throw error('ATTACHMENT_CORRUPT');
+      decoded = await decryptPackage(original.bytes, 'manifest', null, work, signal);
+      version(decoded.value.formatVersion, originVersion);
+      validateManifest(decoded.value);
+      for (const metadata of decoded.value.blobs) {
+        const item = inventory.get(metadata.locator);
+        if (!item || item.kind !== 'blob' || item.size !== metadata.packageBytes) throw error('ATTACHMENT_CORRUPT');
+        let input, plain;
+        try {
+          input = await managedRead(item.file, work, signal);
+          plain = await decryptPackage(input.bytes, 'blob', metadata, work, signal);
+        } finally { if (plain) { plain.bytes.fill(0); plain.reservation.release(); } await input?.release?.(); }
+      }
+      const existing = inventory.get(backupLocator);
+      if (existing) {
+        if (existing.kind !== 'backup') throw error('ATTACHMENT_CORRUPT');
+        backupRead = await managedRead(existing.file, work, signal);
+        backupDecoded = await decryptPackage(backupRead.bytes, 'manifest', null, work, signal);
+        version(backupDecoded.value.formatVersion, originVersion);
+        if (!backupRead.bytes.equals(original.bytes)) throw error('ATTACHMENT_CORRUPT');
+        return;
+      }
+      diskHold = reserveDisk(original.bytes.length);
+      const file = manage('backup', backupLocator);
+      const identity = await reader.atomicWriteManaged(file, original.bytes, {
+        signal, work,
+        beforeCommit() { assertOpen(signal); if (epoch !== expectedEpoch) throw error('ATTACHMENT_PREVIEW_STALE'); },
+        async verify({ bytes }) {
+          if (!bytes.equals(original.bytes)) throw error('ATTACHMENT_CORRUPT');
+          const checked = await decryptPackage(bytes, 'manifest', null, work, signal);
+          try { version(checked.value.formatVersion, originVersion); if (!sameData(checked.value, decoded.value)) throw error('ATTACHMENT_CORRUPT'); }
+          finally { checked.release(); }
+        },
+      });
+      diskBytes += original.bytes.length;
+      inventory.set(backupLocator, { kind: 'backup', locator: backupLocator, identity, size: original.bytes.length, file });
+      protectedPackages.add(backupLocator);
+    } finally {
+      backupDecoded?.release(); await backupRead?.release?.(); decoded?.release(); await original?.release?.(); diskHold?.release();
+    }
   }
   async function persist(work, signal, { extraRows = [], extraBlobs = [], durableNs = new Set(), expectedEpoch = epoch } = {}) {
     if (!ioAvailable() || !scope || (!manifestTrusted && manifestBytes)) throw error('ATTACHMENT_STORAGE_UNAVAILABLE');
@@ -439,6 +565,8 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
       diskHold = reserveDisk(LIMITS.MAX_BLOB_PACKAGE_BYTES);
       encoded = await encryptPackage(value, 'manifest', null, work, signal);
       diskHold.release(); diskHold = reserveDisk(encoded.bytes.length);
+      if (value.formatVersion >= MANIFEST_V2 && manifestVersion === MANIFEST_V1) await ensureManifestBackup(MANIFEST_V1, BACKUP_LOCATOR, work, signal, expectedEpoch);
+      else if (value.formatVersion === MANIFEST_V3 && manifestVersion === MANIFEST_V2) await ensureManifestBackup(MANIFEST_V2, BACKUP_V2_LOCATOR, work, signal, expectedEpoch);
       const file = manage('manifest', null, manifestIdentity);
       const identity = await reader.atomicWriteManaged(file, encoded.bytes, {
         signal, work,
@@ -454,7 +582,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
       // flush is scheduled. A close racing the native completion never causes
       // a second write, a reopen, or deletion of newly referenced committed data.
       const oldBytes = manifestBytes;
-      manifestFile = file; manifestIdentity = identity; manifestBytes = encoded.bytes.length;
+      manifestFile = file; manifestIdentity = identity; manifestBytes = encoded.bytes.length; manifestVersion = value.formatVersion;
       diskBytes += manifestBytes - oldBytes;
       inventory.set('manifest.enc.json', { kind: 'manifest', locator: 'manifest.enc.json', identity, size: manifestBytes, file });
       manifestTrusted = true; dirty = false;
@@ -482,6 +610,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
           diskBytes += entry.size;
           if (diskBytes > LIMITS.MAX_CACHE_DISK_BYTES) throw error('ATTACHMENT_CACHE_LIMIT');
           inventory.set(entry.locator, { ...entry, file });
+          if (entry.kind === 'backup') protectedPackages.add(entry.locator);
         }
         const entry = inventory.get('manifest.enc.json');
         if (!entry) {
@@ -496,7 +625,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
         manifestRead = await managedRead(manifestFile, work, signal);
         decoded = await decryptPackage(manifestRead.bytes, 'manifest', null, work, signal);
         assertOpen(signal);
-        const value = decoded.value;
+        const value = decoded.value; manifestVersion = value.formatVersion;
         for (const nsValue of value.namespaces) {
           const allocation = budget.reserveRetained(metadataBytes(nsValue)); stagedReservations.push(allocation);
           namespaces.set(nsValue.namespaceRef, { ...clone(nsValue), durable: true, allocation });
@@ -506,7 +635,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
           if (item && (item.kind !== 'blob' || item.size !== blobValue.packageBytes)) throw error('ATTACHMENT_CORRUPT');
           const allocation = budget.reserveRetained(metadataBytes(blobValue)); stagedReservations.push(allocation);
           const blob = { ...clone(blobValue), durable: true, deleted: !item, file: item?.file || manage('blob', blobValue.locator), identity: item?.identity, allocation, raw: null, rawAllocation: null };
-          blobs.set(blob.blobId, blob); dedupe.set(key(blob.rawDigest, blob.decodeVersion, blob.extractVersion), blob.blobId);
+          blobs.set(blob.blobId, blob); dedupe.set(key(blob), blob.blobId);
         }
         for (const rowValue of value.records) {
           const allocation = budget.reserveRetained(metadataBytes(rowValue)); stagedReservations.push(allocation);
@@ -561,35 +690,78 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
     return Object.freeze({ draftRevision: ns.draftRevision, messageRevision: ns.messageRevision });
   }
   function getRecord(idValue, locator) { return rowSnapshot(authoritative(idValue, locator)); }
-  function publicRef(row) { return publicAttachmentRef({ ...row, byteLength: row.rawByteLength, budget: { extractedChars: row.extractedChars, selectedChars: row.selectedChars, selectedBytes: row.selectedBytes ?? 0, estimatedTokens: row.estimatedTokens ?? 0, truncated: row.selectedChars < row.extractedChars } }); }
+  function publicRef(row) {
+    if (isImage(row)) return publicAttachmentRef(row);
+    if (isE7(row)) {
+      return publicAttachmentRef({
+        ...row,
+        refVersion: 3,
+        byteLength: row.sourceByteLength ?? row.rawByteLength,
+        budget: {
+          kind: row.mediaKind === 'ocr' ? 'ocr' : (row.mediaKind === 'audio' || row.mediaKind === 'video') ? 'media' : 'document',
+          selectedChars: row.selectedChars,
+          truncated: row.selectedChars < row.extractedChars,
+        },
+      });
+    }
+    return publicAttachmentRef({ ...row, byteLength: row.rawByteLength, budget: { extractedChars: row.extractedChars, selectedChars: row.selectedChars, selectedBytes: row.selectedBytes ?? 0, estimatedTokens: row.estimatedTokens ?? 0, truncated: row.selectedChars < row.extractedChars } });
+  }
   function list(locator) { const ns = namespaceFor(locator); return [...records.values()].filter(row => row.sessionNamespaceRef === ns.namespaceRef && row.status !== 'deleted').map(publicRef); }
 
   function validateCaptures(captures) {
     if (!Array.isArray(captures) || captures.length < 1 || captures.length > LIMITS.MAX_SELECTION_FILES) throw error('ATTACHMENT_REFERENCE_INVALID');
-    let bytes = 0;
+    let bytes = 0, imageBytes = 0, imageCount = 0, hasE7 = false;
     for (const capture of captures) {
-      assertFields(capture, CAPTURE_FIELDS);
+      // Validate descriptors before reading a caller's media discriminator.
+      assertFields(capture, [...CAPTURE_FIELDS, ...IMAGE_CAPTURE_FIELDS, ...E7_CAPTURE_FIELDS]);
+      assertFields(capture, isImage(capture) ? IMAGE_CAPTURE_FIELDS : isE7(capture) ? E7_CAPTURE_FIELDS : CAPTURE_FIELDS);
       if (!Buffer.isBuffer(capture.rawBytes)) throw error('ATTACHMENT_REFERENCE_INVALID');
       integer(capture.rawBytes.length, LIMITS.MAX_FILE_BYTES, 'ATTACHMENT_FILE_LIMIT');
-      bytes += capture.rawBytes.length;
-      if (bytes > LIMITS.MAX_SELECTION_RAW_BYTES) throw error('ATTACHMENT_SELECTION_LIMIT');
-      if (!['user_upload', 'at_project_ref'].includes(capture.sourceKind)) throw error('ATTACHMENT_REFERENCE_INVALID');
+      if (!['user_upload', 'at_project_ref', 'archive_extract'].includes(capture.sourceKind)) throw error('ATTACHMENT_REFERENCE_INVALID');
       text(capture.name, 4096); text(capture.mimeType || 'text/plain', 128);
-      version(capture.decodeVersion ?? VERSION); version(capture.extractVersion ?? VERSION);
-      integer(capture.extractedChars, LIMITS.MAX_FILE_BYTES, 'ATTACHMENT_REFERENCE_INVALID');
-      const selectedChars = capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
-      integer(selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS, 'ATTACHMENT_REFERENCE_INVALID');
-      if (selectedChars > capture.extractedChars) throw error('ATTACHMENT_REFERENCE_INVALID');
+      if (isImage(capture)) {
+        digest(capture.rawDigest); digest(capture.sourceDigest);
+        integer(capture.sourceByteLength, IMAGE_LIMITS.MAX_SOURCE_BYTES, 'ATTACHMENT_FILE_LIMIT');
+        if (!capture.sourceByteLength || !['image/png', 'image/jpeg'].includes(capture.sourceMimeType)) throw error('ATTACHMENT_IMAGE_INVALID');
+        validateImageMetadata({ ...capture, rawByteLength: capture.rawBytes.length });
+        validateNormalizedPng(capture.rawBytes, capture.image);
+        if (capture.sourceInfo?.range != null) throw error('ATTACHMENT_IMAGE_RANGE_UNSUPPORTED');
+        imageCount++; imageBytes += capture.rawBytes.length;
+        if (imageCount > IMAGE_LIMITS.MAX_IMAGES || imageBytes > IMAGE_LIMITS.MAX_SELECTION_PNG_BYTES) throw error('ATTACHMENT_IMAGE_LIMIT');
+        bytes += capture.sourceByteLength;
+      } else if (isE7(capture)) {
+        hasE7 = true;
+        digest(capture.rawDigest); digest(capture.sourceDigest);
+        integer(capture.sourceByteLength, E7_LIMITS.MAX_MEDIA_BYTES, 'ATTACHMENT_FILE_LIMIT');
+        text(capture.sourceMimeType, 128);
+        validateE7Metadata({ ...capture, provenance: normalizeProvenance(capture.provenance || {}) });
+        integer(capture.extractedChars, LIMITS.MAX_FILE_BYTES, 'ATTACHMENT_REFERENCE_INVALID');
+        const selectedChars = capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
+        integer(selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS, 'ATTACHMENT_REFERENCE_INVALID');
+        if (selectedChars > capture.extractedChars) throw error('ATTACHMENT_REFERENCE_INVALID');
+        bytes += capture.rawBytes.length;
+      } else {
+        version(capture.decodeVersion ?? TEXT_VERSION); version(capture.extractVersion ?? TEXT_VERSION);
+        integer(capture.extractedChars, LIMITS.MAX_FILE_BYTES, 'ATTACHMENT_REFERENCE_INVALID');
+        const selectedChars = capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS);
+        integer(selectedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS, 'ATTACHMENT_REFERENCE_INVALID');
+        if (selectedChars > capture.extractedChars) throw error('ATTACHMENT_REFERENCE_INVALID');
+        bytes += capture.rawBytes.length;
+      }
+      const maxBytes = hasE7 ? E7_LIMITS.MAX_MEDIA_BYTES * LIMITS.MAX_SELECTION_FILES : LIMITS.MAX_SELECTION_RAW_BYTES;
+      if (bytes > maxBytes) throw error('ATTACHMENT_SELECTION_LIMIT');
       if (capture.rawDigest !== undefined) digest(capture.rawDigest);
       cleanSourceInfo(capture.sourceInfo, capture.sourceKind);
       if (capture.selectedAt !== undefined) integer(capture.selectedAt);
     }
   }
   function makeRow(capture, ns, blob, at, storageMode) {
-    return { recordVersion: VERSION, attachmentId: random('att_'), profileNamespace, logicalSessionId: ns.sessionId,
+    return { recordVersion: blobRecordVersion(blob), attachmentId: random('att_'), profileNamespace, logicalSessionId: ns.sessionId,
       sessionNamespaceRef: ns.namespaceRef, blobKey: blob.blobId, name: sanitizeName(capture.name), mimeType: capture.mimeType || 'text/plain', sourceKind: capture.sourceKind,
-      rawDigest: blob.rawDigest, rawByteLength: blob.rawByteLength, decodeVersion: blob.decodeVersion, extractVersion: blob.extractVersion,
-      extractedChars: capture.extractedChars, selectedChars: capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS),
+      rawDigest: blob.rawDigest, rawByteLength: blob.rawByteLength, ...mediaFields(blob),
+      ...(isImage(blob) ? { sourceDigest: capture.sourceDigest, sourceByteLength: capture.sourceByteLength, sourceMimeType: capture.sourceMimeType }
+        : isE7(blob) ? { sourceDigest: capture.sourceDigest, sourceByteLength: capture.sourceByteLength, sourceMimeType: capture.sourceMimeType, extractedChars: capture.extractedChars, selectedChars: capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS) }
+          : { extractedChars: capture.extractedChars, selectedChars: capture.selectedChars ?? Math.min(capture.extractedChars, LIMITS.MAX_FILE_TEXT_CODEPOINTS) }),
       sourceInfo: cleanSourceInfo(capture.sourceInfo, capture.sourceKind), selectedAt: capture.selectedAt ?? at, createdAt: at, lastAccessAt: at, expiresAt: at + LIMITS.CACHE_IDLE_TTL_MS,
       refGeneration: 1, draftLinked: true, messageLinked: false, status: 'ready', storageMode,
     };
@@ -633,8 +805,8 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
           assertOpen(signal);
           const rawDigest = hash(capture.rawBytes);
           if (capture.rawDigest !== undefined && capture.rawDigest !== rawDigest) throw error('ATTACHMENT_SOURCE_CHANGED');
-          const decodeVersion = capture.decodeVersion ?? VERSION, extractVersion = capture.extractVersion ?? VERSION;
-          const contentKey = key(rawDigest, decodeVersion, extractVersion);
+          const media = mediaFields(capture);
+          const contentKey = key({ ...media, rawDigest });
           let blob = stagedDedupe.get(contentKey) || blobs.get(dedupe.get(contentKey));
           if (blob && (blob.deleted || (mode === 'memory' && blob.durable) || protectedPackages.has(blob.locator))) blob = null;
           if (blob && blob.durable && !newBlobs.includes(blob)) {
@@ -649,7 +821,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
           if (blob && !blob.durable && blob.raw && !blob.raw.equals(capture.rawBytes)) throw error('ATTACHMENT_CORRUPT');
           if (!blob) {
             const blobId = random('blob_');
-            blob = { blobId, locator: `${blobId.slice(5)}.enc.json`, rawDigest, rawByteLength: capture.rawBytes.length, decodeVersion, extractVersion, packageBytes: 0,
+            blob = { blobId, locator: `${blobId.slice(5)}.enc.json`, rawDigest, rawByteLength: capture.rawBytes.length, ...media, packageBytes: 0,
               durable: mode === 'encrypted', deleted: false, raw: null, rawAllocation: null, file: null, identity: null, createdOnDisk: false };
             blob.allocation = budget.reserveRetained(metadataBytes({ blobId, rawDigest, rawByteLength: blob.rawByteLength, locator: blob.locator })); blobAllocations.push(blob.allocation);
             newBlobs.push(blob); stagedDedupe.set(contentKey, blob);
@@ -660,13 +832,22 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
         }
         if (mode === 'encrypted') {
           try {
+            if (manifestVersion === MANIFEST_V1 && (newRows.some(isImage) || newRows.some(isE7))) {
+              const staging = reserveDisk(LIMITS.MAX_BLOB_PACKAGE_BYTES);
+              try { await ensureManifestBackup(MANIFEST_V1, BACKUP_LOCATOR, work, signal, initialEpoch); }
+              finally { staging.release(); }
+            } else if (manifestVersion === MANIFEST_V2 && newRows.some(isE7)) {
+              const staging = reserveDisk(LIMITS.MAX_BLOB_PACKAGE_BYTES);
+              try { await ensureManifestBackup(MANIFEST_V2, BACKUP_V2_LOCATOR, work, signal, initialEpoch); }
+              finally { staging.release(); }
+            }
             for (const blob of newBlobs) {
               const capture = captures[newRows.findIndex(row => row.blobKey === blob.blobId)];
               let encoded, diskHold;
               try {
                 diskHold = reserveDisk(LIMITS.MAX_BLOB_PACKAGE_BYTES);
-                encoded = await encryptPackage({ formatVersion: VERSION, profileNamespace, blobId: blob.blobId, rawDigest: blob.rawDigest, rawByteLength: blob.rawByteLength,
-                  decodeVersion: blob.decodeVersion, extractVersion: blob.extractVersion, rawBytesBase64: '' }, 'blob', capture.rawBytes, work, signal);
+                encoded = await encryptPackage({ formatVersion: blobRecordVersion(blob), profileNamespace, blobId: blob.blobId, rawDigest: blob.rawDigest, rawByteLength: blob.rawByteLength,
+                  ...mediaFields(blob), rawBytesBase64: '' }, 'blob', capture.rawBytes, work, signal);
                 diskHold.release(); diskHold = reserveDisk(encoded.bytes.length);
                 blob.file = manage('blob', blob.locator);
                 const identity = await reader.atomicWriteManaged(blob.file, encoded.bytes, {
@@ -699,10 +880,10 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
             // becomes unsafe. Replace only this new batch's logical targets.
             for (const row of newRows) if (!newBlobs.some(blob => blob.blobId === row.blobKey)) {
               const capture = captures[newRows.indexOf(row)], blobId = random('blob_');
-              const blob = { blobId, locator: `${blobId.slice(5)}.enc.json`, rawDigest: row.rawDigest, rawByteLength: row.rawByteLength, decodeVersion: row.decodeVersion, extractVersion: row.extractVersion,
+              const blob = { blobId, locator: `${blobId.slice(5)}.enc.json`, rawDigest: row.rawDigest, rawByteLength: row.rawByteLength, ...mediaFields(row),
                 packageBytes: 0, durable: false, deleted: false, raw: null, rawAllocation: null, createdOnDisk: false };
               blob.allocation = budget.reserveRetained(metadataBytes({ blobId, rawDigest: row.rawDigest })); blobAllocations.push(blob.allocation);
-              newBlobs.push(blob); row.blobKey = blobId; stagedDedupe.set(key(blob.rawDigest, blob.decodeVersion, blob.extractVersion), blob);
+              newBlobs.push(blob); row.blobKey = blobId; stagedDedupe.set(key(blob), blob);
               void capture;
             }
           }
@@ -720,7 +901,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
         if (closed) throw error('ABORTED');
         // No await between publication and returning refs. Atomic manifest
         // commit has already passed beforeCommit's final lifecycle/epoch check.
-        for (const blob of newBlobs) { blobs.set(blob.blobId, blob); dedupe.set(key(blob.rawDigest, blob.decodeVersion, blob.extractVersion), blob.blobId); }
+        for (const blob of newBlobs) { blobs.set(blob.blobId, blob); dedupe.set(key(blob), blob.blobId); }
         for (const row of newRows) records.set(row.attachmentId, row);
         ns.lastAccessAt = at;
         const sameOwnerShared = newRows.filter(row => [...records.values()].some(old => old.attachmentId !== row.attachmentId && old.sessionNamespaceRef === ns.namespaceRef && old.blobKey === row.blobKey)).length;
@@ -765,7 +946,7 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
         } finally { if (decoded) { decoded.bytes.fill(0); decoded.reservation.release(); } await value?.release?.(); }
       }
       blob.deleted = true; changed = true; dirty = true;
-      const contentKey = key(blob.rawDigest, blob.decodeVersion, blob.extractVersion);
+      const contentKey = key(blob);
       if (dedupe.get(contentKey) === blob.blobId) dedupe.delete(contentKey);
       if (blob.raw) { blob.raw.fill(0); blob.raw = null; }
       release(blob.rawAllocation); blob.rawAllocation = null;

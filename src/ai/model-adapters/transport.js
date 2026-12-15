@@ -1,8 +1,8 @@
 'use strict';
 
-const { ModelError, requireValue, bytes, parseJson, safeError } = require('./common');
+const { ModelError, requireValue, bytes, parseJson, safeError, imageWireReplacer } = require('./common');
 const { assertModelOperationBudget, checkModelOperationBudget, reserveModelOperationWire, notifyModelOperationDispatch, measureModelJson } = require('../model-operation-budget');
-function createRequestContext({ signal, timeoutMs, limits, onEvent, operationBudget, operationInfo, resolveHeaders, deadlineAt }) {
+function createRequestContext({ signal, timeoutMs, limits, onEvent, operationBudget, operationInfo, resolveHeaders, deadlineAt, imageInfo, validateImages }) {
   assertModelOperationBudget(operationBudget);
   const controller = new AbortController(); let reader = null; let readerClosed = false; let response = null; let cleanup; let disposal; let fetchCleanup;
   const releases = [];
@@ -68,18 +68,24 @@ function createRequestContext({ signal, timeoutMs, limits, onEvent, operationBud
       return disposal;
     },
   };
-  if (operationBudget !== undefined) {
+  context.imageInfo = imageInfo;
+  if (operationBudget !== undefined || imageInfo?.imageCount) {
     context.resolveHeaders = resolveHeaders;
     context.prepareWire = async (body) => {
-      checkSignal();
+      checkSignal(); validateImages?.();
       const measured = measureModelJson(body, { maxRequestBytes: limits.maxRequestBytes, contextLimit: operationInfo.contextLimit, maxOutputTokens: operationInfo.maxOutputTokens });
-      const release = await reserveModelOperationWire(operationBudget, info({ stage: 'wire', ...measured, stringBytes: 2 * measured.jsonCodeUnits }));
+      context.imageInfo = measured;
+      // Cover UTF-16 JSON plus transient base64 and data-URL strings. Borrowed
+      // PNG bytes remain owned by the accepted attachment operation.
+      const stringBytes = 2 * (measured.jsonCodeUnits + (measured.imageEncodedBytes || 0) + (measured.imageStringUnits || 0));
+      const release = operationBudget === undefined ? undefined : await reserveModelOperationWire(operationBudget, info({ stage: 'wire', ...measured, stringBytes }));
       if (release) releases.push(release);
-      checkSignal(); return measured;
+      checkSignal(); validateImages?.(); return measured;
     };
+    context.validateImages = validateImages;
     context.validateWire = ({ approxInputTokens }) => requireValue(approxInputTokens + operationInfo.maxOutputTokens <= operationInfo.contextLimit, 'MODEL_CONTEXT_LIMIT', 'The request and reserved output exceed the accepted operation context window.');
     context.trackFetch = (promise) => { fetchCleanup = Promise.resolve(promise).then(() => {}, () => {}); };
-    context.onDispatch = (fields) => notifyModelOperationDispatch(operationBudget, info(fields));
+    if (operationBudget !== undefined) context.onDispatch = (fields) => notifyModelOperationDispatch(operationBudget, info(fields));
   }
   return context;
 }
@@ -94,10 +100,11 @@ function safeHeaders(response, sentHeaders = {}) {
   return { ...(requestId !== undefined ? { requestId } : {}), ...(retryAfterMs !== undefined ? { retryAfter: retryAfterMs / 1000, retryAfterMs } : {}) };
 }
 async function postJson({ url, body, headers, fetchFn, context, onAttempt }) {
-  if (context.prepareWire) await context.prepareWire(body);
-  const encoded = JSON.stringify(body); const requestBytes = bytes(encoded);
+  const measured = context.prepareWire ? await context.prepareWire(body) : undefined;
+  const encoded = JSON.stringify(body, imageWireReplacer); const requestBytes = bytes(encoded);
   requireValue(requestBytes <= context.limits.maxRequestBytes, 'MODEL_LIMIT_EXCEEDED', 'The model request exceeds the encoded body limit.');
-  const wire = { requestBytes, approxInputTokens: Math.ceil(encoded.length / 4) };
+  if (measured) requireValue(requestBytes === measured.requestBytes && encoded.length === measured.jsonCodeUnits, 'MODEL_INPUT_INVALID', 'The model wire changed during encoding.');
+  const wire = { ...measured, requestBytes, approxInputTokens: measured?.approxInputTokens ?? Math.ceil(encoded.length / 4) };
   context.validateWire?.(wire); context.checkSignal();
   const fetchImpl = fetchFn || globalThis.fetch; requireValue(typeof fetchImpl === 'function', 'MODEL_CONNECTION_FAILED', 'No model transport is available.');
   const sentHeaders = context.resolveHeaders ? { ...headers, ...await context.resolveHeaders() } : headers;
@@ -105,7 +112,7 @@ async function postJson({ url, body, headers, fetchFn, context, onAttempt }) {
   await context.check({ stage: 'dispatch', ...wire });
   // A stop/deadline can occur while main's async check is waiting (or block its timer).
   // No await or notification is allowed between this independent check and fetch.
-  context.checkSignal();
+  context.validateImages?.(); context.checkSignal();
   let physical; const attemptId = onAttempt();
   try { physical = Promise.resolve(fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', ...sentHeaders }, body: encoded, redirect: 'error', signal: context.signal })); }
   catch (error) { physical = Promise.reject(error); }

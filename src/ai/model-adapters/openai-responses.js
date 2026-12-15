@@ -1,14 +1,15 @@
 'use strict';
-const { requireValue, record, parseJson, bytes, emit } = require('./common');
+const { requireValue, record, parseJson, bytes, emit, encodeUserContent, snapshotMessages, sameMessageHistory } = require('./common');
+const { measureModelJson } = require('../model-operation-budget');
 const { postJson, readJson, readSse } = require('./transport');
 const STATES = new WeakMap();
 function invalidate(token) { if (token && typeof token === 'object') STATES.delete(token); }
-function encodeMessages(messages) {
+function encodeMessages(messages, sizingOnly = false) {
   const result = [];
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') { result.push({ type: 'function_call_output', call_id: m.toolCallId, output: m.content }); continue; }
-    if (m.content || !m.toolCalls?.length) result.push({ role: m.role, content: m.content });
+    if (m.content || !m.toolCalls?.length) result.push({ role: m.role, content: m.role === 'user' && Array.isArray(m.content) ? encodeUserContent(m.content, 'openai-responses', sizingOnly) : m.content });
     for (const call of m.toolCalls || []) result.push({ type: 'function_call', call_id: call.id, name: call.name, arguments: call.argumentsJson });
   }
   return result;
@@ -39,13 +40,14 @@ function requireOutput(turn, context) {
   requireValue(false, 'MODEL_EMPTY_RESPONSE', 'The model returned no text or tool calls.');
 }
 function prepareInput(binding, messages, token) {
-  if (token === undefined || token === null) return encodeMessages(messages);
+  if (token === undefined || token === null) return { input: encodeMessages(messages), replay: [{ messages: snapshotMessages(messages) }] };
   const state = record(token) && STATES.get(token);
   requireValue(state && state.binding === binding, 'MODEL_STATE_INVALID', 'Responses continuation does not belong to this run binding.');
   const expected = [...state.messages, { role: 'assistant', content: state.turn.content, ...(state.turn.toolCalls.length ? { toolCalls: state.turn.toolCalls } : {}) }];
-  requireValue(messages.length > expected.length && JSON.stringify(messages.slice(0, expected.length)) === JSON.stringify(expected), 'MODEL_STATE_INVALID', 'Responses continuation history no longer matches the accepted turn.');
+  requireValue(messages.length > expected.length && sameMessageHistory(messages, expected), 'MODEL_STATE_INVALID', 'Responses continuation history no longer matches the accepted turn.');
   STATES.delete(token);
-  return [...structuredClone(state.input), ...structuredClone(state.output), ...encodeMessages(messages.slice(expected.length))];
+  const replay = [...state.replay, { messages: snapshotMessages(messages.slice(expected.length)) }];
+  return { input: replay.flatMap((entry) => entry.messages ? encodeMessages(entry.messages) : structuredClone(entry.output)), replay };
 }
 function sameIdentity(initial, item) {
   requireValue(record(item) && item.type === initial.type && (initial.id === undefined || item.id === initial.id), 'MODEL_PROTOCOL_ERROR', 'Responses output item identity changed during the stream.');
@@ -160,17 +162,21 @@ async function readStream(response, context) {
   if (!emitted) emit(context.onEvent, final.content);
   return raw;
 }
-async function invoke(options) {
-  const { binding, messages, tools, request, providerState, headers, url, context, fetchFn, onAttempt } = options;
-  const input = prepareInput(binding, messages, providerState);
+function buildRequestBody({ binding, messages, tools, request, sizingOnly = false, input = encodeMessages(messages, sizingOnly) }) {
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content);
   const body = { model: binding.model, input, store: false, stream: request.stream, max_output_tokens: request.maxOutputTokens };
   if (system.length) body.instructions = system.join('\n\n'); if (request.temperature !== undefined) body.temperature = request.temperature;
   if (tools.length) body.tools = tools.map((t) => ({ type: 'function', ...t }));
+  return body;
+}
+async function invoke(options) {
+  const { binding, messages, request, providerState, headers, url, context, fetchFn, onAttempt } = options;
+  const { input, replay } = prepareInput(binding, messages, providerState);
+  const body = buildRequestBody({ ...options, input });
   // Continuation may include opaque output items that are absent from the
   // normalized history; budget the actual stateless input before any request.
   const window = binding.capabilities.contextWindow?.tokens;
-  if (window !== null && window !== undefined) requireValue(Math.ceil(JSON.stringify({ input, instructions: body.instructions, tools: body.tools }).length / 4) + request.maxOutputTokens <= window, 'MODEL_CONTEXT_LIMIT', 'The request and reserved output exceed the configured context window.');
+  if (window !== null && window !== undefined) measureModelJson(body, { maxRequestBytes: context.limits.maxRequestBytes, contextLimit: window, maxOutputTokens: request.maxOutputTokens });
   const response = await postJson({ url, body, headers, fetchFn, context, onAttempt });
   const raw = request.stream ? await readStream(response, context) : await readJson(response, context);
   context.check(); const turn = normalize(raw);
@@ -178,7 +184,7 @@ async function invoke(options) {
   // completed turn can retain upstream usage as MODEL_EMPTY_RESPONSE.
   requireOutput(turn, context);
   if (!request.stream) emit(context.onEvent, turn.content);
-  const token = Object.freeze({}); STATES.set(token, { binding, messages: structuredClone(messages), input: structuredClone(input), output: structuredClone(raw.output), turn: { content: turn.content, toolCalls: structuredClone(turn.toolCalls) } });
+  const token = Object.freeze({}); STATES.set(token, { binding, messages: snapshotMessages(messages), replay: [...replay, { output: structuredClone(raw.output) }], turn: { content: turn.content, toolCalls: structuredClone(turn.toolCalls) } });
   return { ...turn, providerState: token };
 }
-module.exports = { invoke, invalidate, encodeMessages };
+module.exports = { invoke, invalidate, encodeMessages, buildRequestBody };

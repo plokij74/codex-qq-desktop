@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { E7_LIMITS, E7_MEDIA_KINDS, E7_FORMATS, normalizeProvenance, normalizeE7Budget } = require('./document-contract');
 
 const LIMITS = Object.freeze({
   MAX_FILE_BYTES: 2 * 1024 * 1024,
@@ -40,9 +41,33 @@ const LIMITS = Object.freeze({
 });
 
 const ATTACHMENT_ERRORS = Object.freeze({
-  ATTACHMENT_TYPE_UNSUPPORTED: '仅支持 E5 白名单中的 UTF-8 文本文件；图片和复杂文档尚未支持。',
+  MODEL_CONTEXT_LIMIT: '本次消息、附件与输出预留超过所选模型的上下文上限；请减少内容或图片后重新准备。',
+  MODEL_LIMIT_EXCEEDED: '包含附件的完整模型请求超过大小上限；请减少消息或附件后重新准备。',
+  MODEL_CAPABILITY_UNKNOWN: '所选模型的图片能力尚未确认；请明确配置支持图片的模型后重新准备。',
+  MODEL_CAPABILITY_UNSUPPORTED: '所选模型不支持图片；不会静默改成文字或切换模型。' ,
+  ATTACHMENT_IMAGE_INVALID: '图片损坏、格式不匹配或含不支持的多帧、位深、颜色数据。',
+  ATTACHMENT_IMAGE_DIMENSIONS: '图片尺寸或像素超过上限，请自行调整后重新选择。',
+  ATTACHMENT_IMAGE_LIMIT: '本次最多 4 张图片，规范化 PNG 合计不超过 2 MiB。',
+  ATTACHMENT_IMAGE_DECODER_UNAVAILABLE: '受控图片解码器不可用；不会退回主进程解码。',
+  ATTACHMENT_IMAGE_DECODE_TIMEOUT: '图片解码超时，请等待清理后重新选择。',
+  ATTACHMENT_IMAGE_RANGE_UNSUPPORTED: '图片引用不支持行号范围，请移除范围后重新准备。',
+  ATTACHMENT_DOCUMENT_UNSUPPORTED: '该文档格式暂不支持或未通过安全矩阵验证；请使用支持的文档格式。',
+  ATTACHMENT_DOCUMENT_MACRO_BLOCKED: '检测到含宏或 VBA 脚本的文档，已安全拦截；不会执行宏或静默放行。',
+  ATTACHMENT_DOCUMENT_ENCRYPTED: '检测到加密或 DRM 保护的文档，已拒绝；不会尝试破解密码。',
+  ATTACHMENT_DOCUMENT_CORRUPT: '文档结构损坏、含非法 XML/XXE 或流校验失败；不会展示虚假正文。',
+  ATTACHMENT_DOCUMENT_LIMIT: '文档超过字节、页数、工作表、单元格或幻灯片硬上限，请缩小文档后重试。',
+  ATTACHMENT_ARCHIVE_TRAVERSAL: '压缩包条目包含路径穿越、绝对路径、符号链接或非法设备名，已安全拦截。',
+  ATTACHMENT_ARCHIVE_BOMB: '压缩包超过条目数、解压字节、压缩比或嵌套深度上限，已终止并清理。',
+  ATTACHMENT_ARCHIVE_ENCRYPTED: '检测到加密压缩包或加密条目，已拒绝；不会尝试破解密码。',
+  ATTACHMENT_OCR_UNAVAILABLE: '本机 OCR 引擎或语言包不可用；不会静默上传至第三方云端。',
+  ATTACHMENT_OCR_EMPTY: '图像或扫描页未能识别出有效文字，请核对原图；不会编造内容。',
+  ATTACHMENT_MEDIA_UNSUPPORTED: '不支持的音视频容器/编码或未启用转写能力；附件解析不等同实时语音通话。',
+  ATTACHMENT_MEDIA_DURATION_LIMIT: '音视频超过 10 分钟时长或 25 MiB 上限，请裁剪后重新选择。',
+  ATTACHMENT_PARSER_UNAVAILABLE: '受限文档/压缩包/媒体解析器不可用；不会退回主进程或系统 shell 解析。',
+  ATTACHMENT_PARSE_TIMEOUT: '复杂文档、OCR 或压缩包解析超时，已终止并等待清理。',
+  ATTACHMENT_TYPE_UNSUPPORTED: '仅支持白名单 UTF-8 文本、静态 PNG/JPEG 图片与已验证的文档/压缩包/媒体格式。',
   ATTACHMENT_ENCODING_INVALID: '文件不是有效 UTF-8 文本，或含不支持的编码、二进制或控制字符。',
-  ATTACHMENT_FILE_LIMIT: '文件超过 2 MiB 硬读取上限，请选择较小文本文件。',
+  ATTACHMENT_FILE_LIMIT: '文件超过硬读取上限，请选择较小文件。',
   ATTACHMENT_SELECTION_LIMIT: '本次最多选择 8 个文件、合计 8 MiB，请减少附件。',
   ATTACHMENT_TEXT_LIMIT: '本次文本超过上限，请缩小预览前缀或范围后重新确认。',
   ATTACHMENT_CAPTURE_BUSY: '已有文件读取正在执行或清理，请稍后再试。',
@@ -66,7 +91,7 @@ const ATTACHMENT_ERRORS = Object.freeze({
   ABORTED: '附件操作已取消或窗口/授权已失效。',
 });
 const RECORD_STATUSES = Object.freeze(['ready', 'missing', 'corrupt', 'expired', 'deleted', 'revoked', 'legacy_unavailable', 'unsupported']);
-const SOURCE_KINDS = Object.freeze(['user_upload', 'at_project_ref']);
+const SOURCE_KINDS = Object.freeze(['user_upload', 'at_project_ref', 'archive_extract']);
 const workBrands = new WeakMap();
 
 function attachmentError(code = 'ATTACHMENT_REFERENCE_INVALID') {
@@ -144,22 +169,42 @@ function publicAttachmentRef(record = {}) {
   const status = data(record, 'status', 'ready');
   const mode = data(record, 'storageMode', 'unavailable');
   const mime = data(record, 'mimeType', 'application/octet-stream');
+  const mediaKind = data(record, 'mediaKind', '');
+  const isImage = mediaKind === 'image';
+  const isE7 = E7_MEDIA_KINDS.includes(mediaKind);
+  const maxByteCap = isE7 ? E7_LIMITS.MAX_MEDIA_BYTES : LIMITS.MAX_FILE_BYTES;
+  const rawFormat = data(record, 'format', '');
   return {
-    refVersion: 1,
+    refVersion: isE7 ? 3 : isImage ? 2 : 1,
     attachmentId: typeof data(record, 'attachmentId', '') === 'string' ? data(record, 'attachmentId', '').slice(0, LIMITS.MAX_PUBLIC_ID_CHARS) : '',
     name: sanitizeName(data(record, 'name', '')),
     mimeType: typeof mime === 'string' && mime.length <= 128 && /^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(mime) ? mime : 'application/octet-stream',
-    size: nonnegative(data(record, 'rawByteLength', data(record, 'byteLength', data(record, 'size', 0))), LIMITS.MAX_FILE_BYTES),
+    size: nonnegative(data(record, 'sourceByteLength', data(record, 'rawByteLength', data(record, 'byteLength', data(record, 'size', 0)))), maxByteCap),
     source: SOURCE_KINDS.includes(source) ? source : 'tool_output',
     status: RECORD_STATUSES.includes(status) ? status : 'legacy_unavailable',
     storageMode: ['encrypted', 'memory'].includes(mode) ? mode : 'unavailable',
-    budget: publicBudget(data(record, 'budget', {})),
+    ...(isImage ? {
+      mediaKind: 'image',
+      image: {
+        width: nonnegative(data(data(record, 'image', {}), 'width', 0), 4096),
+        height: nonnegative(data(data(record, 'image', {}), 'height', 0), 4096),
+        normalizedByteLength: nonnegative(data(data(record, 'image', {}), 'normalizedByteLength', 0), LIMITS.MAX_FILE_BYTES),
+      },
+      budget: { kind: 'image', imageCount: 1 },
+    } : isE7 ? {
+      mediaKind,
+      format: E7_FORMATS.includes(rawFormat) ? rawFormat : 'pdf',
+      provenance: normalizeProvenance(data(record, 'provenance', {})),
+      budget: normalizeE7Budget(data(record, 'budget', {}), mediaKind),
+    } : { budget: publicBudget(data(record, 'budget', {})) }),
   };
 }
 function normalizePublicAttachment(raw = {}) {
   const result = publicAttachmentRef(raw);
   const version = data(raw, 'refVersion', 0);
-  if (version !== 1 || !/^att_[a-f0-9]{32}$/.test(result.attachmentId) || !SOURCE_KINDS.includes(result.source)) {
+  const imageValid = version === 2 && result.mediaKind === 'image' && result.mimeType === 'image/png' && result.image.width > 0 && result.image.height > 0 && result.image.width * result.image.height <= 4194304 && result.image.normalizedByteLength > 0;
+  const e7Valid = version === 3 && E7_MEDIA_KINDS.includes(result.mediaKind) && E7_FORMATS.includes(data(raw, 'format', ''));
+  if (!(version === 1 && !result.mediaKind || imageValid || e7Valid) || !/^att_[a-f0-9]{32}$/.test(result.attachmentId) || !SOURCE_KINDS.includes(result.source)) {
     result.status = data(raw, 'status', '') === 'unsupported' ? 'unsupported' : 'legacy_unavailable';
     result.storageMode = 'unavailable';
   }

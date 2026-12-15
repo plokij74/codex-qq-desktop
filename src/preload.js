@@ -18,14 +18,15 @@ function attachmentSendSnapshot(payload = {}) {
     result.project = payload.project ? attachmentFields(payload.project, ['id', 'name', 'path']) : null;
   }
   if (Array.isArray(payload.attachmentSelections)) {
-    result.attachmentSelections = payload.attachmentSelections.map(selection => attachmentFields(selection, ['attachmentId', 'prefixCodePoints']));
+    result.attachmentSelections = payload.attachmentSelections.map(selection => selection?.kind === 'image'
+      ? attachmentFields(selection, ['attachmentId', 'kind']) : attachmentFields(selection, ['attachmentId', 'prefixCodePoints']));
   }
   return result;
 }
 const attachments = Object.freeze({
   registerSession: async (payload = {}) => ipcRenderer.invoke('attachments:registerSession', attachmentFields(payload, ['sessionId', 'clientRequestId'])),
   restoreSession: async (payload = {}) => ipcRenderer.invoke('attachments:restoreSession', attachmentFields(payload, ['sessionId', 'namespaceRef', 'clientRequestId'])),
-  chooseExternal: async (payload = {}) => ipcRenderer.invoke('attachments:chooseExternal', attachmentEnvelope(payload)),
+  chooseExternal: async (payload = {}) => ipcRenderer.invoke('attachments:chooseExternal', attachmentEnvelope(payload, ['kind'])),
   proposeDrop: async (payload = {}) => {
     let files;
     try { files = Array.from(payload.files || []); } catch { files = []; }
@@ -41,7 +42,7 @@ const attachments = Object.freeze({
         paths.push(candidate);
       }
     } catch { return { ok: false, code: 'ATTACHMENT_DROP_CANDIDATES_REQUIRED', error: '拖放对象不是可确认的本地文件；请重新选择' }; }
-    return ipcRenderer.invoke('attachments:proposeDrop', { ...attachmentEnvelope(payload), paths });
+    return ipcRenderer.invoke('attachments:proposeDrop', { ...attachmentEnvelope(payload, ['kind']), paths });
   },
   captureProjectRefs: async (payload = {}) => ipcRenderer.invoke('attachments:captureProjectRefs', {
     ...attachmentSendSnapshot(payload),
@@ -50,6 +51,10 @@ const attachments = Object.freeze({
   list: async (payload = {}) => ipcRenderer.invoke('attachments:list', attachmentEnvelope(payload)),
   prepareSend: async (payload = {}) => ipcRenderer.invoke('attachments:prepareSend', attachmentSendSnapshot(payload)),
   previewPage: async (payload = {}) => ipcRenderer.invoke('attachments:previewPage', attachmentEnvelope(payload, ['previewId', 'attachmentId', 'offset', 'limit'])),
+  previewImage: async (payload = {}) => ipcRenderer.invoke('attachments:previewImage', attachmentEnvelope(payload, ['previewId', 'attachmentId'])),
+  inspectArchive: async (payload = {}) => ipcRenderer.invoke('attachments:inspectArchive', attachmentEnvelope(payload, ['attachmentId'])),
+  extractArchive: async (payload = {}) => ipcRenderer.invoke('attachments:extractArchive', attachmentEnvelope(payload, ['attachmentId', 'entryIds'])),
+  runOcr: async (payload = {}) => ipcRenderer.invoke('attachments:runOcr', attachmentEnvelope(payload, ['attachmentId', 'language'])),
   remove: async (payload = {}) => ipcRenderer.invoke('attachments:remove', attachmentEnvelope(payload, ['attachmentId'])),
   deleteCopy: async (payload = {}) => ipcRenderer.invoke('attachments:deleteCopy', attachmentEnvelope(payload, ['attachmentId'])),
   cancel: async (payload = {}) => ipcRenderer.invoke('attachments:cancel', attachmentEnvelope(payload, ['previewId', 'targetClientRequestId'])),
@@ -122,6 +127,99 @@ contextBridge.exposeInMainWorld('codex', {
   runTerminal: (payload) => ipcRenderer.invoke('terminal:run', payload),
   stopTerminal: (payload) => ipcRenderer.invoke('terminal:stop', payload || {}),
   clearTerminal: () => ipcRenderer.invoke('terminal:clear'),
+  pty: Object.freeze({
+    create: (payload = {}) => ipcRenderer.invoke('pty:create', {
+      sessionId: String(payload?.sessionId || ''),
+      projectId: String(payload?.projectId || ''),
+      projectPath: String(payload?.projectPath || ''),
+      cwd: typeof payload?.cwd === 'string' ? payload.cwd : undefined,
+      shell: payload?.shell === 'cmd' ? 'cmd' : payload?.shell === 'powershell' ? 'powershell' : undefined,
+      cols: Number.isFinite(Number(payload?.cols)) ? Number(payload.cols) : undefined,
+      rows: Number.isFinite(Number(payload?.rows)) ? Number(payload.rows) : undefined,
+      requestedMode: typeof payload?.requestedMode === 'string' ? payload.requestedMode : undefined,
+    }),
+    list: (payload = {}) => ipcRenderer.invoke('pty:list', {
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,
+    }),
+    attach: (payload = {}) => ipcRenderer.invoke('pty:attach', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+    }),
+    write: (payload = {}) => ipcRenderer.invoke('pty:write', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      data: typeof payload?.data === 'string' ? payload.data : '',
+      secretMode: payload?.secretMode === true,
+    }),
+    resize: (payload = {}) => ipcRenderer.invoke('pty:resize', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      cols: Number(payload?.cols),
+      rows: Number(payload?.rows),
+    }),
+    signal: (payload = {}) => ipcRenderer.invoke('pty:signal', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      signal: String(payload?.signal || ''),
+    }),
+    ack: (payload = {}) => ipcRenderer.invoke('pty:ack', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      bytes: Number(payload?.bytes || 0),
+    }),
+    close: (payload = {}) => ipcRenderer.invoke('pty:close', {
+      ptyId: String(payload?.ptyId || ''),
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+    }),
+    redact: (text) => ipcRenderer.invoke('pty:redact', { text: String(text || '') }),
+    onEvent: (cb) => {
+      const listener = (_e, data) => cb(data);
+      ipcRenderer.on('pty:event', listener);
+      return () => ipcRenderer.removeListener('pty:event', listener);
+    },
+  }),
+  tasks: Object.freeze({
+    list: (payload = {}) => ipcRenderer.invoke('tasks:list', {
+      kind: typeof payload?.kind === 'string' ? payload.kind : undefined,
+      state: typeof payload?.state === 'string' ? payload.state : undefined,
+      projectPath: typeof payload?.projectPath === 'string' ? payload.projectPath : undefined,
+      sessionId: typeof payload?.sessionId === 'string' ? payload.sessionId : undefined,
+      includeDismissed: Boolean(payload?.includeDismissed),
+    }),
+    get: (payload = {}) => ipcRenderer.invoke('tasks:get', {
+      taskId: String(payload?.taskId || ''),
+    }),
+    start: (payload = {}) => ipcRenderer.invoke('tasks:start', payload || {}),
+    cancel: (payload = {}) => ipcRenderer.invoke('tasks:cancel', {
+      taskId: String(payload?.taskId || ''),
+      reason: typeof payload?.reason === 'string' ? payload.reason : undefined,
+      graceMs: Number.isFinite(Number(payload?.graceMs)) ? Number(payload.graceMs) : undefined,
+    }),
+    claim: (payload = {}) => ipcRenderer.invoke('tasks:claim', {
+      taskId: String(payload?.taskId || ''),
+      claimant: typeof payload?.claimant === 'string' ? payload.claimant : undefined,
+    }),
+    ack: (payload = {}) => ipcRenderer.invoke('tasks:ack', {
+      taskId: String(payload?.taskId || ''),
+    }),
+    dismiss: (payload = {}) => ipcRenderer.invoke('tasks:dismiss', {
+      taskId: String(payload?.taskId || ''),
+    }),
+    recheck: (payload = {}) => ipcRenderer.invoke('tasks:recheck', {
+      taskId: String(payload?.taskId || ''),
+    }),
+    logs: (payload = {}) => ipcRenderer.invoke('tasks:logs', {
+      taskId: String(payload?.taskId || ''),
+      tailBytes: Number.isFinite(Number(payload?.tailBytes)) ? Number(payload.tailBytes) : undefined,
+    }),
+    summary: () => ipcRenderer.invoke('tasks:summary'),
+    onEvent: (cb) => {
+      const listener = (_e, data) => cb(data);
+      ipcRenderer.on('tasks:event', listener);
+      return () => ipcRenderer.removeListener('tasks:event', listener);
+    },
+  }),
   atRefComplete: (payload = {}) => ipcRenderer.invoke('atRef:complete', attachmentFields(payload,
     ['sessionId', 'assistantId', 'modelProfileId', 'expectedRegistryRevision', 'projectBindingId', 'prefix'])),
   atRefExpand: (payload) => ipcRenderer.invoke('atRef:expand', payload || {}),
@@ -202,8 +300,30 @@ contextBridge.exposeInMainWorld('codex', {
   acceptMemory: (payload) => ipcRenderer.invoke('memory:accept', payload || {}),
   updateMemory: (payload) => ipcRenderer.invoke('memory:update', payload || {}),
   webFetch: (payload) => ipcRenderer.invoke('web:fetch', payload || {}),
+  webSearchTest: (payload) => ipcRenderer.invoke('web-search:test', payload || {}),
+  listSites: () => ipcRenderer.invoke('sites:list'),
+  createSite: (payload) => ipcRenderer.invoke('sites:create', payload || {}),
+  updateSite: (payload) => ipcRenderer.invoke('sites:update', payload || {}),
+  deleteSite: (payload) => ipcRenderer.invoke('sites:delete', payload || {}),
+  checkSite: (payload) => ipcRenderer.invoke('sites:check', payload || {}),
+  exportSites: () => ipcRenderer.invoke('sites:export'),
+  importSites: (payload) => ipcRenderer.invoke('sites:import', payload || {}),
   usageSummary: (payload) => ipcRenderer.invoke('usage:summary', payload || {}),
   usageClear: () => ipcRenderer.invoke('usage:clear'),
+  usageQuery: (payload) => ipcRenderer.invoke('usage:query', payload || {}),
+  usageDiagnostics: (payload) => ipcRenderer.invoke('usage:diagnostics', payload || {}),
+  usageExport: (payload) => ipcRenderer.invoke('usage:export', payload || {}),
+  usageResolvePricing: (payload) => ipcRenderer.invoke('usage:pricing:resolve', payload || {}),
+  budgetList: (payload) => ipcRenderer.invoke('budget:list', payload || {}),
+  budgetGet: (payload) => ipcRenderer.invoke('budget:get', payload || {}),
+  budgetCreate: (payload) => ipcRenderer.invoke('budget:create', payload || {}),
+  budgetOverride: (payload) => ipcRenderer.invoke('budget:override', payload || {}),
+  budgetAbort: (payload) => ipcRenderer.invoke('budget:abort', payload || {}),
+  onBudgetEvent: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('budget:event', listener);
+    return () => ipcRenderer.removeListener('budget:event', listener);
+  },
   bindWorktreeProject: (payload) => ipcRenderer.invoke('worktree:bind', payload || {}),
   unbindWorktreeProject: (payload) => ipcRenderer.invoke('worktree:unbind', payload || {}),
   listWorktreeResults: (payload) => ipcRenderer.invoke('worktree:list', payload || {}),

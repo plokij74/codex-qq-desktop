@@ -33,7 +33,8 @@ function harness() {
     chatState: chat.createState({ schemaVersion: 3, sessions: [old, other], activeSessionId: 'old' }), activeSessionId: 'old',
     pendingAttaches: [], pendingAttachmentsBySession: new Map(), pendingChatRequests: new Map(), pendingCompactRequests: new Map(),
     activeForegroundTask: null, chatRun: null, sending: false, defaultAgentModeSeed: 'agent', taskModalSubmitting: false,
-    draftPersistenceError: '', storageWriteBlocked: false, saved: 0, warnings: [], sends: [],
+    draftPersistenceError: '', storageWriteBlocked: false, saved: 0, warnings: [], sends: [], forgottenAttachments: [],
+    forgetAttachmentSession(id) { context.forgottenAttachments.push(id); },
     document: { getElementById: node }, window: { E4ChatState: chat },
     modelManager: { getState: () => ({ registry, mode: 'api' }) },
     FRIENDS: [{ id: 'codex', name: 'Codex' }, { id: 'legacy', name: 'Legacy friend' }],
@@ -83,6 +84,7 @@ test('deleting an active idle session restores its successor draft and discards 
   assert.equal(context.activeSessionId, 'other'); assert.equal(node('chat-input').value, 'Other saved draft');
   assert.equal(Object.hasOwn(context.chatState.draftsBySession, 'old'), false);
   assert.equal(context.chatState.draftsBySession.other.text, 'Other saved draft');
+  assert.deepEqual(context.forgottenAttachments, ['old']);
 });
 
 test('manual compact and a preaccept outbox both prevent deletion of their owning session', async (t) => {
@@ -92,6 +94,7 @@ test('manual compact and a preaccept outbox both prevent deletion of their ownin
     else context.pendingChatRequests.set('request', { outbox: { sessionId: 'old' } });
     await context.deleteSession('old');
     assert.equal(context.sessions.some((item) => item.id === 'old'), true);
+    assert.deepEqual(context.forgottenAttachments, []);
     assert.match(context.warnings.join(' '), /进行|执行|等待|停止/);
   });
 });

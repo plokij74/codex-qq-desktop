@@ -1,11 +1,11 @@
 'use strict';
-const { requireValue, record, parseJson, bytes, emit } = require('./common');
+const { requireValue, record, parseJson, bytes, emit, encodeUserContent } = require('./common');
 const { postJson, readJson, readSse } = require('./transport');
 function finish(reason) {
   const reasons = { end_turn: 'stop', stop_sequence: 'stop', tool_use: 'tool_calls', max_tokens: 'length', model_context_window_exceeded: 'length', refusal: 'filtered' };
   return typeof reason === 'string' && Object.hasOwn(reasons, reason) ? reasons[reason] : 'unknown';
 }
-function encodeMessages(messages) {
+function encodeMessages(messages, sizingOnly = false) {
   const result = [];
   for (const m of messages) {
     if (m.role === 'system') continue;
@@ -16,7 +16,8 @@ function encodeMessages(messages) {
       continue;
     }
     const content = [];
-    if (m.content || !m.toolCalls?.length) content.push({ type: 'text', text: m.content });
+    if (Array.isArray(m.content)) content.push(...encodeUserContent(m.content, 'anthropic-messages', sizingOnly));
+    else if (m.content || !m.toolCalls?.length) content.push({ type: 'text', text: m.content });
     for (const call of m.toolCalls || []) content.push({ type: 'tool_use', id: call.id, name: call.name, input: parseJson(call.argumentsJson, 'MODEL_INPUT_INVALID') });
     result.push({ role: m.role, content });
   }
@@ -40,13 +41,17 @@ function requireOutput(turn, context) {
   context.validatedUsage = turn.rawUsage;
   requireValue(false, 'MODEL_EMPTY_RESPONSE', 'The model returned no text or tool calls.');
 }
-async function invoke(options) {
-  const { binding, messages, tools, request, headers, url, context, fetchFn, onAttempt } = options;
-  const body = { model: binding.model, messages: encodeMessages(messages), max_tokens: request.maxOutputTokens, stream: request.stream };
+function buildRequestBody({ binding, messages, tools, request, sizingOnly = false }) {
+  const body = { model: binding.model, messages: encodeMessages(messages, sizingOnly), max_tokens: request.maxOutputTokens, stream: request.stream };
   const system = messages.filter((m) => m.role === 'system').map((m) => ({ type: 'text', text: m.content })); if (system.length) body.system = system;
   if (request.temperature !== undefined) body.temperature = request.temperature;
   if (request.stop !== undefined) body.stop_sequences = request.stop;
   if (tools.length) body.tools = tools.map((t) => ({ name: t.name, ...(t.description === undefined ? {} : { description: t.description }), input_schema: t.parameters }));
+  return body;
+}
+async function invoke(options) {
+  const { request, headers, url, context, fetchFn, onAttempt } = options;
+  const body = buildRequestBody(options);
   const response = await postJson({ url, body, headers: { ...headers, 'anthropic-version': '2023-06-01' }, fetchFn, context, onAttempt });
   if (!request.stream) { const result = normalize(await readJson(response, context)); requireOutput(result, context); emit(context.onEvent, result.content); return result; }
   let started = false; let stopped = false; let stopReason; let usage = {}; const blocks = new Map();
@@ -89,4 +94,4 @@ async function invoke(options) {
   const result = normalize({ content: [...blocks.values()].map((entry) => entry.raw), stop_reason: stopReason, usage });
   requireOutput(result, context); return result;
 }
-module.exports = { invoke, encodeMessages };
+module.exports = { invoke, encodeMessages, buildRequestBody };

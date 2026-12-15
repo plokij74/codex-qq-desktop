@@ -4,7 +4,7 @@
 const { invokeModelTurn } = require('./model-router');
 const { assertModelOperationBudget } = require('./model-operation-budget');
 const { isResolvedModelBinding } = require('./model-profiles');
-const { ModelError, requireValue, normalizeMessages, unavailableUsage } = require('./model-adapters/common');
+const { ModelError, requireValue, normalizeMessages, unavailableUsage, snapshotMessages, sameMessageHistory } = require('./model-adapters/common');
 const responses = require('./model-adapters/openai-responses');
 function legacyMessages(messages) {
   requireValue(Array.isArray(messages), 'MODEL_INPUT_INVALID', 'Model messages must be an array.');
@@ -27,7 +27,7 @@ function createModelChatFunction({ binding, resolveCredential, fetchFn, signal, 
     const combined = combineSignals([signal, options.signal]); let result;
     try {
       const messages = legacyMessages(options.messages);
-      if (state && (!expectedHistory || messages.length <= expectedHistory.length || JSON.stringify(messages.slice(0, expectedHistory.length)) !== JSON.stringify(expectedHistory))) { responses.invalidate(state); state = undefined; expectedHistory = undefined; }
+      if (state && (!expectedHistory || messages.length <= expectedHistory.length || !sameMessageHistory(messages, expectedHistory))) { responses.invalidate(state); state = undefined; expectedHistory = undefined; }
       const request = {};
       if (options.maxTokens !== undefined) request.maxTokens = options.maxTokens;
       if (options.temperature !== undefined) request.temperaturePreference = options.temperature;
@@ -38,7 +38,7 @@ function createModelChatFunction({ binding, resolveCredential, fetchFn, signal, 
       result = await invokeModelTurn({ binding, resolveCredential, fetchFn, signal: combined.signal, messages, tools: legacyTools(options.tools), request, providerState: state, operationBudget,
         onEvent: typeof options.onDelta === 'function' ? (event) => { if (event.type === 'text-delta') options.onDelta({ text: event.delta }); } : undefined });
       state = result.providerState;
-      expectedHistory = [...messages, { role: 'assistant', content: result.content, ...(result.toolCalls.length ? { toolCalls: result.toolCalls } : {}) }];
+      expectedHistory = snapshotMessages([...messages, { role: 'assistant', content: result.content, ...(result.toolCalls.length ? { toolCalls: result.toolCalls } : {}) }]);
       if (result.attemptId) notify(onUsage, { usage: result.usage, attemptId: result.attemptId, modelSource: result.modelSource, status: 'completed', finishReason: result.finishReason });
       if (typeof onResult === 'function') { try { await onResult(result); } catch { /* successful output is not rolled back by evidence persistence */ } }
       return { role: 'assistant', content: result.content, tool_calls: result.toolCalls.map((t) => ({ id: t.id, type: 'function', function: { name: t.name, arguments: t.argumentsJson } })), usage: result.usage, modelSource: result.modelSource, attemptId: result.attemptId, finish_reason: result.finishReason };

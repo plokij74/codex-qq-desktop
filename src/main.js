@@ -10,10 +10,27 @@ const {
   normalizeDomainList,
   sanitizePricing,
   getSettingsSecretManager,
+  resolveWebSearchApiKey,
 } = require('./ai/settings');
+const { searchWeb } = require('./ai/web-search');
+const {
+  listSites,
+  createSite,
+  updateSite,
+  deleteSite,
+  recordSiteCheck,
+  exportSites,
+  importSites,
+} = require('./ai/site-store');
+const { checkSiteUrl } = require('./ai/site-check');
+const { createPtyManager, PTY_ERROR_CODES } = require('./ai/pty-manager');
+const { authorizeIsolatedPty, authorizeIsolatedExecution } = require('./ai/windows-isolation');
+const { authorizeHostPty } = require('./ai/host-execution');
+const { createBackgroundTaskStore } = require('./ai/background-task-store');
+const { createBackgroundTaskManager } = require('./ai/background-task-manager');
 const { createModelIpcHandlers, registerModelIpc } = require('./ai/model-ipc');
 const { createForegroundRuntime, publicModelSource } = require('./ai/model-runtime');
-const { createModelChatFunction, preflightModelRequest } = require('./ai/model-router');
+const { createModelChatFunction, preflightModelRequest, measureModelRequest } = require('./ai/model-router');
 const { createModelOperationBudget } = require('./ai/model-operation-budget');
 const { LIMITS: ATTACHMENT_LIMITS, attachmentError, publicAttachmentError, createAttachmentBudget, checkedId, normalizeRelativePath, assertFields } = require('./ai/attachment-contract');
 const { createAttachmentReader } = require('./ai/attachment-reader');
@@ -27,6 +44,7 @@ const { assistantContextPolicy, assertAssistantToolAllowed, filterAssistantTools
 const { generateLocalReply } = require('./ai/local-mock');
 const {
   runAgentLoop,
+  prepareAttachmentAgentRequest,
   applyWriteFencesWithGate,
   buildUsageEvent,
 } = require('./ai/agent');
@@ -138,9 +156,13 @@ const {
   usageFilePath,
   appendRecord,
   readRecords,
+  queryRecords,
   pruneRecords,
   clearRecords,
 } = require('./ai/usage-store');
+const { resolveVersionedPricing } = require('./ai/usage-pricing');
+const { createBudgetRegistry } = require('./ai/run-budget');
+const { buildDiagnosticReport, exportEvidenceBundle } = require('./ai/usage-diagnostics');
 
 const PERMISSION_MODES = new Set(['read-only', 'confirm-writes', 'full-auto']);
 const AGENT_MODES = new Set(['plan', 'agent']);
@@ -528,13 +550,14 @@ function attachmentSystemPrompt(binding, project, contextPolicy) {
 }
 function attachmentTarget(binding) {
   return { origin: new URL(binding.baseUrl).origin, providerId: binding.providerId, modelProfileId: binding.modelProfileId,
-    model: binding.model, assistantId: binding.assistantId, protocol: binding.protocol };
+    model: binding.model, assistantId: binding.assistantId, protocol: binding.protocol, vision: binding.capabilities.vision };
 }
 function currentAttachmentUser(messages) {
   const current = [...messages].reverse().find(message => message?.role === 'user');
   if (!current) throw attachmentError('ATTACHMENT_REFERENCE_INVALID');
   const textParts = Array.isArray(current.parts) ? current.parts.filter(part => part?.type === 'text') : [];
   const userText = textParts.length ? textParts.map(part => String(part.text ?? part.content ?? '')).join('\n') : String(current.content || '');
+  if (textParts.length && current.content !== undefined && String(current.content) !== userText) throw attachmentError('ATTACHMENT_REFERENCE_INVALID');
   if (Buffer.byteLength(userText, 'utf8') > ATTACHMENT_LIMITS.MAX_REQUEST_BYTES) throw attachmentError('ATTACHMENT_TEXT_LIMIT');
   return { current, userText };
 }
@@ -583,7 +606,7 @@ async function describeAttachmentSend(event, payload = {}) {
   const budget = { contextLimit: attachmentContextLimit(binding, settings), maxOutputTokens: binding.request.maxOutputTokens };
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify({ senderId: event.sender.id, sessionId: payload.sessionId,
     clientRequestId: payload.clientRequestId, draftRevision: payload.draftRevision ?? 0, attachmentSessionBindingId: payload.attachmentSessionBindingId,
-    attachmentIds, inventory, messages: semanticMessages,
+    attachmentIds, inventory, messages: semanticMessages, orderedParts: current.parts,
     projectBindingId: binding.projectBindingId, assistantId: binding.assistantId, assistantRevision: binding.assistantRevision,
     providerId: binding.providerId, providerRevision: binding.providerRevision, modelProfileId: binding.modelProfileId, modelRevision: binding.modelRevision,
     bindingRevision: binding.bindingRevision, registryRevision: binding.registryRevision, contextPolicy, systemPrompt, policyRevision,
@@ -591,24 +614,34 @@ async function describeAttachmentSend(event, payload = {}) {
     agentMode: plan ? 'agent' : normalizeAgentMode(payload.agentMode), budget,
   })).digest('hex');
   return { binding, settings, project, contextPolicy, policyRevision, systemPrompt, fingerprint, inventory, attachmentIds, userText,
+    agentMode: plan ? 'agent' : normalizeAgentMode(payload.agentMode),
     messages: effectiveMessages, userMessage: createMessageV2({ ...current, sessionId: payload.sessionId, role: 'user', content: userText }),
     target: attachmentTarget(binding), budget, projectBindingId: binding.projectBindingId, sessionId: payload.sessionId,
     clientRequestId: payload.clientRequestId, assistantId: binding.assistantId };
 }
-function preflightAttachmentSelection(description, entries, { work } = {}) {
+async function preflightAttachmentSelection(description, entries, { work } = {}) {
   const source = description.messages.slice();
   const index = source.map(message => message?.role).lastIndexOf('user');
   source[index] = { ...description.userMessage, content: description.userText,
-    parts: [...(description.userMessage.parts || [{ type: 'text', text: description.userText }]).filter(part => part.type !== 'attachment_ref'),
-      ...entries.map(entry => ({ type: 'attachment_ref', ...entry.ref }))] };
-  const projected = buildAttachmentSelectionMessages(source, entries, { work });
-  const messages = [{ role: 'system', content: description.systemPrompt }, ...projected];
-  const tools = []; // Base preview estimate; every actual Agent tool schema/wire is checked before credentials and dispatch.
-  const encoded = JSON.stringify({ model: description.binding.model, messages, tools, request: description.binding.request });
-  const requestBytes = Buffer.byteLength(encoded, 'utf8'), estimatedInputTokens = Math.ceil(encoded.length / 4);
-  if (requestBytes > ATTACHMENT_LIMITS.MAX_REQUEST_BYTES || estimatedInputTokens + description.budget.maxOutputTokens > description.budget.contextLimit) throw attachmentError('ATTACHMENT_TEXT_LIMIT');
-  preflightModelRequest({ binding: description.binding, messages, tools });
-  return { ...description.budget, requestBytes, estimatedInputTokens };
+    parts: require('./ai/attachment-projection').orderedAttachmentParts(description.userMessage, description.userText, entries) };
+  const projected = buildAttachmentSelectionMessages(source, entries, { work, imageMetadataOnly: true });
+  const images = entries.filter(entry => entry.kind === 'image');
+  if (images.length) {
+    const vision = description.binding.capabilities.vision?.state || 'unknown';
+    if (vision !== 'supported') throw Object.assign(new Error('所选模型尚未确认支持图片。'), { code: vision === 'unknown' ? 'MODEL_CAPABILITY_UNKNOWN' : 'MODEL_CAPABILITY_UNSUPPORTED' });
+  }
+  // Include the same known Agent system prefix and static tool schemas without
+  // starting providers, consulting memory, reading credentials or creating handles.
+  // MCP schemas discovered only after provider startup still face the dispatch guard.
+  const useAgent = description.contextPolicy.toolsAllowed && shouldUseAgent({ settings: description.settings, project: description.project, modelBinding: description.binding });
+  const initial = useAgent ? await prepareAttachmentAgentRequest({ project: description.project, settings: description.settings,
+    modelBinding: description.binding, agentMode: description.agentMode }) : { systemPrompt: description.systemPrompt, tools: [] };
+  const messages = [{ role: 'system', content: initial.systemPrompt }, ...projected];
+  const measured = measureModelRequest({ binding: description.binding, messages, tools: initial.tools, contextLimit: description.budget.contextLimit });
+  const imageContextReserve = images.length * require('./ai/image-contract').IMAGE_LIMITS.CONTEXT_RESERVE_PER_IMAGE;
+  return { ...description.budget, requestBytes: measured.requestBytes, estimatedInputTokens: measured.approxInputTokens,
+    textApprox: measured.approxInputTokens - imageContextReserve,
+    ...(images.length ? { imageCount: images.length, imageEncodedBytes: measured.imageEncodedBytes, imageContextReserve } : {}) };
 }
 async function validateAttachmentCurrent(event, description, { signal } = {}) {
   if (signal?.aborted || !isAuthorizedMainSender(event)) throw attachmentError('ABORTED');
@@ -628,7 +661,7 @@ async function resolveAttachmentProject(event, description, { signal, work } = {
     permissionMode: description.settings.permissionMode, policyLevel: description.settings.executionPolicy, agentMode: 'plan' });
   try {
     const permission = await gate.authorize({ tool: 'read_file', risk: 'read', path: '.', args: { path: '.' },
-      summary: '读取本次显式选择的项目文本附件', sessionKey: description.sessionId, signal, agentMode: 'plan' });
+      summary: '读取本次显式选择的项目附件（文本或静态 PNG/JPEG）', sessionKey: description.sessionId, signal, agentMode: 'plan' });
     if (!permission?.allowed) throw attachmentError('ATTACHMENT_READ_DENIED');
   } finally { gate.cancelPending?.('附件读取许可检查结束'); }
   if (!isAuthorizedMainSender(event) || signal?.aborted || !isProjectRootSnapshotCurrent(binding)) throw attachmentError('ABORTED');
@@ -648,13 +681,13 @@ function getAttachmentIpc() {
   attachmentStore = createAttachmentStore({ cacheRoot: path.join(userDataPath(), 'attachments-v1'), profileNamespace, safeStorage: safeAdapter, reader, budget: attachmentBudget });
   attachmentIpc = createAttachmentIpcHandlers({ reader, store: attachmentStore, budget: attachmentBudget, authorizeSender: authorizeAttachmentSender,
     describeSend: describeAttachmentSend, resolveProject: resolveAttachmentProject, validateCurrent: validateAttachmentCurrent, preflightSelection: preflightAttachmentSelection,
-    chooseExternal: async event => {
+    chooseExternal: async (event, { kind = 'text' } = {}) => {
       if (!authorizeAttachmentSender(event)) throw attachmentError();
-      const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), { title: '选择本次允许读取的文本附件', properties: ['openFile', 'multiSelections'],
-        filters: [{ name: '文本文件', extensions: ['txt', 'md', 'json', 'csv', 'js', 'ts', 'py', 'log', 'yaml', 'yml', 'xml', 'html', 'css', 'sql'] }] });
+      const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), { title: kind === 'image' ? '选择本次允许读取的静态 PNG/JPEG 图片' : '选择本次允许读取的附件', properties: ['openFile', 'multiSelections'],
+        filters: kind === 'image' ? [{ name: '静态图片', extensions: ['png', 'jpg', 'jpeg'] }] : [{ name: '文本文件', extensions: ['txt', 'md', 'json', 'csv', 'js', 'ts', 'py', 'log', 'yaml', 'yml', 'xml', 'html', 'css', 'sql'] }] });
       if (!isAuthorizedMainSender(event)) throw attachmentError('ABORTED'); return selected.canceled ? [] : selected.filePaths;
     },
-    confirmDrop: event => attachmentConfirmation(event, '允许读取并复制本次拖入的文本文件？源文件不会被修改或删除。'),
+    confirmDrop: event => attachmentConfirmation(event, '允许读取并复制本次拖入的附件？图片将去除元数据并规范化为 PNG；源文件不会被修改或删除。'),
     confirmRestore: event => attachmentConfirmation(event, '恢复本应用保存的附件副本？这不允许重新读取旧源路径。'),
     confirmDelete: event => attachmentConfirmation(event, '删除本应用保存的附件副本？源文件不会被删除。'),
     confirmClear: event => attachmentConfirmation(event, '清理当前会话的附件副本？源文件不会被删除。'),
@@ -666,7 +699,7 @@ function getAttachmentIpc() {
 function createAttachmentOperationBudget(lease, run) {
   let wireWork = null;
   const summary = attachmentRunSummary(run);
-  const attachmentSummary = Object.fromEntries(['count', 'rawBytes', 'selectedBytes', 'selectedChars', 'truncatedCount'].map(key => [key, summary[key]]));
+  const attachmentSummary = Object.fromEntries(['count', 'rawBytes', 'selectedBytes', 'selectedChars', 'truncatedCount', 'imageCount', 'imageEncodedBytes', 'imageContextReserve'].filter(key => summary[key] !== undefined).map(key => [key, summary[key]]));
   return createModelOperationBudget({ binding: lease.binding, contextLimit: attachmentContextLimit(lease.binding, lease.settings),
     compactMaxApproxTokens: lease.settings.compactMaxApproxTokens, attachmentSummary,
     check: async () => { await run.check({ work: wireWork }); },
@@ -1154,6 +1187,14 @@ function toPublicSettings(s, senderId) {
     webTimeoutMs: clampInt(s.webTimeoutMs, 3000, 60000, 15000),
     webMaxBytes: clampInt(s.webMaxBytes, 32768, 4194304, 524288),
     webMaxChars: clampInt(s.webMaxChars, 1000, 50000, 15000),
+    webSearchEnabled: s.webSearchEnabled === true,
+    webSearchProvider: ['tavily', 'brave', 'searxng'].includes(s.webSearchProvider) ? s.webSearchProvider : 'tavily',
+    webSearchEndpoint: String(s.webSearchEndpoint || ''),
+    webSearchRequireConfirm: s.webSearchRequireConfirm !== false,
+    webSearchMaxResults: clampInt(s.webSearchMaxResults, 1, 10, 5),
+    webSearchTimeoutMs: clampInt(s.webSearchTimeoutMs, 3000, 30000, 15000),
+    webSearchApiKeyConfigured: s.webSearchApiKeyConfigured === true,
+    webSearchCostPerQuery: s.webSearchCostPerQuery ?? null,
     usageEnabled: s.usageEnabled !== false,
     usageMaxRecords: clampInt(s.usageMaxRecords, 500, 50000, 5000),
     usagePricing: sanitizePricing(s.usagePricing),
@@ -1282,6 +1323,8 @@ function createWindow() {
   win.webContents.once('destroyed', () => {
     dropMcpRootTokens(worktreeSenderId);
     mcpProjectBySender.delete(worktreeSenderId);
+    if (typeof ptySenders !== 'undefined') ptySenders.delete(String(worktreeSenderId));
+    if (typeof ptyManager !== 'undefined') ptyManager.closeForWindow(worktreeSenderId).catch(() => {});
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   return win;
@@ -1303,10 +1346,17 @@ if (!hasSingleInstanceLock) {
     // Decrypt the verification stores now so an interrupted job is recorded as
     // such before any window asks for it. This never re-runs a command.
     try { getEngineeringIpc().restoreAtStartup(); } catch {}
+    try { getBackgroundTaskManager().restoreAtStartup(); } catch {}
     createWindow();
     if (process.platform === 'win32') app.setAppUserModelId?.('com.codex.qqdesktop');
-    powerMonitor?.on?.('suspend', () => engineeringIpc?.suspendCiWatches());
-    powerMonitor?.on?.('resume', () => engineeringIpc?.resumeCiWatches());
+    powerMonitor?.on?.('suspend', () => {
+      engineeringIpc?.suspendCiWatches();
+      backgroundTaskManager?.handleSuspend();
+    });
+    powerMonitor?.on?.('resume', () => {
+      engineeringIpc?.resumeCiWatches();
+      backgroundTaskManager?.handleResume();
+    });
     restoreMcpTasksAtStartup().catch(() => {});
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -1337,7 +1387,11 @@ app.on('before-quit', (event) => {
     Promise.resolve().then(() => mcpSessionManager?.closeAll?.()),
     Promise.resolve().then(() => mcpTaskManager?.close?.()),
     Promise.resolve().then(() => mcpElicitationController?.cancelAll?.()),
-    Promise.resolve().then(() => engineeringIpc?.close?.()),
+    Promise.resolve().then(async () => {
+      try { await backgroundTaskManager?.shutdown?.({ timeoutMs: 4000 }); } catch {}
+      try { engineeringIpc?.close?.(); } catch {}
+      try { await ptyManager?.closeAll?.(); } catch {}
+    }),
     Promise.resolve().then(async () => {
       await lease?.completion;
       await attachmentIpc?.service.close();
@@ -1392,6 +1446,8 @@ ipcMain.handle('settings:save', async (event, partial = {}) => {
     'memoryEnabled',
     'memoryCandidateEnabled',
     'webEnabled',
+    'webSearchEnabled',
+    'webSearchRequireConfirm',
     'usageEnabled',
     'codeIndexEnabled',
     'ciWatchSystemNotifications',
@@ -1408,6 +1464,8 @@ ipcMain.handle('settings:save', async (event, partial = {}) => {
     ['webTimeoutMs', 3000, 60000, 15000],
     ['webMaxBytes', 32768, 4194304, 524288],
     ['webMaxChars', 1000, 50000, 15000],
+    ['webSearchMaxResults', 1, 10, 5],
+    ['webSearchTimeoutMs', 3000, 30000, 15000],
     ['usageMaxRecords', 500, 50000, 5000],
   ]) {
     if (k in nextPartial) nextPartial[k] = clampInt(nextPartial[k], min, max, fallback);
@@ -1981,7 +2039,7 @@ ipcMain.handle('memory:update', async (_e, payload = {}) => memoryUpdate({
 // call routes through the sender-scoped opaque binding token.
 for (const channel of ['attachments:registerSession', 'attachments:restoreSession', 'attachments:chooseExternal',
   'attachments:proposeDrop', 'attachments:list', 'attachments:captureProjectRefs', 'attachments:prepareSend',
-  'attachments:previewPage', 'attachments:remove', 'attachments:deleteCopy', 'attachments:cancel',
+  'attachments:previewPage', 'attachments:previewImage', 'attachments:remove', 'attachments:deleteCopy', 'attachments:cancel',
   'attachments:cacheStatus', 'attachments:clearCache']) {
   ipcMain.handle(channel, async (event, payload = {}) => {
     if (!authorizeAttachmentSender(event)) return { ok: false, ...publicAttachmentError(attachmentError()) };
@@ -2382,6 +2440,209 @@ ipcMain.handle('terminal:clear', async () => {
   return { ok: true };
 });
 
+// --- Phase E9: Interactive ConPTY terminal IPC (isolated from chat:event) ---
+
+const ptySenders = new Map();
+const ptyManager = createPtyManager({
+  getSettings: () => modelSettings(),
+  onEvent: (ownerId, envelope) => {
+    const sender = ptySenders.get(String(ownerId));
+    if (sender && !sender.isDestroyed()) {
+      safeSend(sender, 'pty:event', envelope);
+    }
+  },
+});
+
+function ptyIpcError(err) {
+  const code = (err && typeof err.code === 'string' && PTY_ERROR_CODES[err.code])
+    ? err.code
+    : (err && typeof err.code === 'string' && err.code) || PTY_ERROR_CODES.PTY_NATIVE_PROTOCOL_ERROR;
+  const message = redactSecrets(err instanceof Error ? err.message : String(err || code));
+  return { ok: false, code, error: message };
+}
+
+ipcMain.handle('pty:create', async (event, payload = {}) => {
+  const sender = event.sender;
+  const ownerId = String(sender.id);
+  ptySenders.set(ownerId, sender);
+  try {
+    const settings = modelSettings();
+    if (settings.terminalEnabled !== true) {
+      return { ok: false, code: PTY_ERROR_CODES.PTY_DISABLED, error: '终端未启用。请在设置中打开「允许终端」。' };
+    }
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+    const projectId = typeof payload.projectId === 'string' ? payload.projectId.trim() : '';
+    const projectPath = typeof payload.projectPath === 'string' ? payload.projectPath.trim() : '';
+    const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : undefined;
+    const shell = payload.shell === 'cmd' ? 'cmd' : payload.shell === 'powershell' ? 'powershell' : (settings.ptyDefaultShell === 'cmd' ? 'cmd' : 'powershell');
+    const requestedMode = String(payload.requestedMode || settings.executionPolicy || 'strict-isolated').toLowerCase().replace(/_/g, '-');
+
+    if (!sessionId || !projectId || !projectPath) {
+      return { ok: false, code: PTY_ERROR_CODES.PTY_INVALID_PARAMS, error: '创建交互终端需要有效的会话与项目路径' };
+    }
+    if (!['strict-isolated', 'workspace-write', 'host-unconfined'].includes(requestedMode)) {
+      return { ok: false, code: PTY_ERROR_CODES.PTY_INVALID_PARAMS, error: '不支持的执行模式' };
+    }
+
+    let isolatedGrant = null;
+    let hostGrant = null;
+    if (requestedMode === 'host-unconfined') {
+      hostGrant = await authorizeHostPty({
+        projectRoot: projectPath,
+        cwd,
+        sessionId,
+        projectId,
+        shell,
+        confirm: async (scope) => {
+          if (!sender || sender.isDestroyed()) return false;
+          const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender), {
+            type: 'warning',
+            title: '确认启动宿主非隔离终端（高风险）',
+            message: '此交互终端将在宿主机直接运行，没有操作系统文件或网络隔离。',
+            detail: redactSecrets(`项目：${scope.projectRoot}\n目录：${scope.cwd}\nShell：${scope.shell}\n\n子进程可访问当前账户的项目外文件与网络；请仅在完全信任当前操作时允许。`),
+            buttons: ['取消', '允许宿主终端'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          });
+          return res.response === 1 && !sender.isDestroyed();
+        },
+      });
+    } else {
+      isolatedGrant = await authorizeIsolatedPty({
+        projectRoot: projectPath,
+        cwd,
+        sessionId,
+        projectId,
+        shell,
+        policyLevel: requestedMode,
+        confirm: async (scope) => {
+          if (!sender || sender.isDestroyed()) return false;
+          if (settings.terminalRequireConfirm === false) return true;
+          const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender), {
+            type: 'question',
+            title: '确认启动隔离交互终端',
+            message: '此交互终端在 Windows AppContainer + Job 对象内运行，网络全部拒绝。',
+            detail: redactSecrets(`项目：${scope.projectRoot}\n目录：${scope.cwd}\nShell：${scope.shell}\n工作区：${scope.executionMode === 'workspace-write' ? '允许项目内读写' : '项目内只读'}\n\n仅允许访问当前项目与私有临时目录，失败绝不会自动降级为宿主终端。`),
+            buttons: ['取消', '启动隔离终端'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          });
+          return res.response === 1 && !sender.isDestroyed();
+        },
+      });
+    }
+
+    const pty = await ptyManager.create({
+      sessionId,
+      projectId,
+      projectPath,
+      cwd,
+      shell,
+      cols: payload.cols,
+      rows: payload.rows,
+      requestedMode,
+      isolatedGrant,
+      hostGrant,
+    }, { ownerId });
+    return { ok: true, pty };
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:list', async (event, payload = {}) => {
+  try {
+    const items = ptyManager.list({
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+      projectId: typeof payload.projectId === 'string' ? payload.projectId : undefined,
+    }, event.sender.id);
+    return { ok: true, items };
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:attach', async (event, payload = {}) => {
+  try {
+    ptySenders.set(String(event.sender.id), event.sender);
+    const snapshot = ptyManager.attach({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+    }, event.sender.id);
+    return { ok: true, ...snapshot };
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:write', async (event, payload = {}) => {
+  try {
+    return ptyManager.write({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+      data: typeof payload.data === 'string' ? payload.data : '',
+      secretMode: payload.secretMode === true,
+    }, event.sender.id);
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:resize', async (event, payload = {}) => {
+  try {
+    return ptyManager.resize({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+      cols: payload.cols,
+      rows: payload.rows,
+    }, event.sender.id);
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:signal', async (event, payload = {}) => {
+  try {
+    return ptyManager.signal({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+      signal: String(payload.signal || ''),
+    }, event.sender.id);
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:ack', async (event, payload = {}) => {
+  try {
+    return ptyManager.ack({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+      bytes: payload.bytes,
+    }, event.sender.id);
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:close', async (event, payload = {}) => {
+  try {
+    return await ptyManager.close({
+      ptyId: String(payload.ptyId || ''),
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
+    }, event.sender.id);
+  } catch (err) {
+    return ptyIpcError(err);
+  }
+});
+
+ipcMain.handle('pty:redact', async (_event, payload = {}) => {
+  const raw = typeof payload?.text === 'string' ? payload.text : '';
+  return { ok: true, text: redactSecrets(raw).slice(0, 16000) };
+});
+
 ipcMain.handle('atRef:complete', (event, payload = {}) => {
   const operation = { abort: new AbortController(), completion: null };
   const timer = setTimeout(() => operation.abort.abort(), ATTACHMENT_LIMITS.CAPTURE_TIMEOUT_MS);
@@ -2578,6 +2839,8 @@ async function executeAcceptedChat(event, payload, opts, lease) {
     terminalRequireConfirm: settings.terminalRequireConfirm !== false,
     webEnabled: settings.webEnabled === true,
     webRequireConfirm: settings.webRequireConfirm !== false,
+    webSearchEnabled: settings.webSearchEnabled === true,
+    webSearchRequireConfirm: settings.webSearchRequireConfirm !== false,
     agentMode,
     onApprovalNeeded: async (approvalPayload) => {
       const approvalEvent = {
@@ -2788,7 +3051,7 @@ async function executeAcceptedChat(event, payload, opts, lease) {
           : { ok: false, code: 'ENGINEERING_PROJECT_BINDING_INVALID', error: '项目绑定已失效' },
       },
     };
-    // Only the current consumed run may add text; all historical refs stay metadata.
+    // Only the current consumed run may add text/image bytes; history stays metadata.
     const modelMessages = lease.attachmentRun
       ? await attachmentBudget.withWork({ signal }, work => projectAttachmentRunMessages(messages, lease.attachmentRun, { work }))
       : messagesForModel(messages);
@@ -2928,7 +3191,10 @@ async function executeAcceptedChat(event, payload, opts, lease) {
         signal,
         agentMode,
         registry: project?.path ? undefined : createMemoryOnlyRegistry(),
-        extensions: runExtensions,
+        extensions: {
+          ...(runExtensions || {}),
+          resolveWebSearchApiKey: () => resolveWebSearchApiKey(userDataPath()),
+        },
       });
       const out = {
         content: result.content,
@@ -3112,13 +3378,84 @@ ipcMain.handle('web:fetch', async (_event, payload = {}) => {
   }
 });
 
+ipcMain.handle('web-search:test', async (_event, payload = {}) => {
+  const settings = modelSettings();
+  const provider = ['tavily', 'brave', 'searxng'].includes(payload.provider)
+    ? payload.provider
+    : (settings.webSearchProvider || 'tavily');
+  const endpoint = typeof payload.endpoint === 'string' && payload.endpoint.trim()
+    ? payload.endpoint.trim()
+    : (settings.webSearchEndpoint || '');
+  const apiKey = typeof payload.apiKey === 'string' && payload.apiKey.trim()
+    ? payload.apiKey.trim()
+    : resolveWebSearchApiKey(userDataPath());
+  const started = Date.now();
+  try {
+    const res = await searchWeb({ query: 'example', maxResults: 1 }, {
+      provider,
+      apiKey,
+      endpoint,
+      maxResults: 1,
+      timeoutMs: settings.webSearchTimeoutMs || 15000,
+      allowDomains: [],
+      denyDomains: [],
+    });
+    return {
+      ok: res.ok,
+      provider,
+      latencyMs: Date.now() - started,
+      ...(res.ok
+        ? { count: res.totalReturned }
+        : { code: res.code, error: res.error }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider,
+      latencyMs: Date.now() - started,
+      code: 'SEARCH_NETWORK_ERROR',
+      error: err?.message || String(err),
+    };
+  }
+});
+
+ipcMain.handle('sites:list', async () => listSites(userDataPath()));
+ipcMain.handle('sites:create', async (_event, payload = {}) => createSite(userDataPath(), payload));
+ipcMain.handle('sites:update', async (_event, payload = {}) => updateSite(userDataPath(), String(payload?.id || ''), payload?.patch || payload));
+ipcMain.handle('sites:delete', async (_event, payload = {}) => deleteSite(userDataPath(), String(payload?.id || '')));
+ipcMain.handle('sites:check', async (_event, payload = {}) => {
+  const id = String(payload?.id || '');
+  const { sites } = listSites(userDataPath());
+  const site = sites.find((s) => s.id === id);
+  if (!site) return { ok: false, error: '未找到指定站点' };
+  const check = await checkSiteUrl(site.url, { timeoutMs: 10000 });
+  return recordSiteCheck(userDataPath(), id, check);
+});
+ipcMain.handle('sites:export', async () => exportSites(userDataPath()));
+ipcMain.handle('sites:import', async (_event, payload = {}) => importSites(
+  userDataPath(),
+  payload?.data ?? payload,
+  { mode: payload?.mode === 'replace' ? 'replace' : 'merge' },
+));
+
 ipcMain.handle('usage:summary', async (_event, payload = {}) => {
   const settings = modelSettings();
   if (settings.usageEnabled === false) {
     return { ok: false, error: '用量统计未启用' };
   }
   try {
-    const { records, skipped } = readRecords(usageFilePath(userDataPath()));
+    const { records: allRecords, skipped } = readRecords(usageFilePath(userDataPath()));
+    const records = allRecords.filter((r) => {
+      if (payload.projectId && r.projectId !== payload.projectId) return false;
+      if (payload.projectKey && r.projectKey !== payload.projectKey) return false;
+      if (payload.taskId && r.taskId !== payload.taskId) return false;
+      if (payload.subagentId && r.subagentId !== payload.subagentId) return false;
+      if (payload.workflowRunRef && r.workflowRunRef !== payload.workflowRunRef) return false;
+      if (payload.sessionId && r.sessionId !== payload.sessionId) return false;
+      if (payload.model && r.model !== payload.model) return false;
+      if (payload.kind && r.kind !== payload.kind) return false;
+      return true;
+    });
     const from = Number(payload.from) || 0;
     const to = Number(payload.to) || Infinity;
     const currency = String(settings.usageCurrency || '$');
@@ -3126,11 +3463,15 @@ ipcMain.handle('usage:summary', async (_event, payload = {}) => {
     const filtered = recordsInRange
       .map((record) => record.cur === currency ? record : { ...record, cost: null });
     const currencies = [...new Set(recordsInRange.map((record) => record.cur).filter(Boolean))];
-    const { totals, groups } = aggregate(filtered, { groupBy: payload.groupBy });
+    const agg = aggregate(filtered, { groupBy: payload.groupBy });
     return {
       ok: true,
-      totals,
-      groups,
+      totals: agg.totals,
+      groups: agg.groups,
+      byCurrency: agg.byCurrency,
+      availability: agg.availability,
+      cacheStats: agg.cacheStats,
+      retryStats: agg.retryStats,
       skipped,
       currency,
       mixedCurrencies: currencies.filter((value) => value !== currency),
@@ -3151,4 +3492,245 @@ ipcMain.handle('usage:clear', async () => {
   } catch {
     return { ok: false, error: '清空用量记录失败' };
   }
+});
+
+// --- Phase E11: Usage Diagnostics, Evidence Export & Budget Control Plane IPC ---
+
+function broadcastBudgetEvent(event) {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+        safeSend(win.webContents, 'budget:event', event);
+      }
+    }
+  } catch { /* ignore broadcast failures during shutdown */ }
+}
+
+const budgetRegistry = createBudgetRegistry({ onEvent: broadcastBudgetEvent });
+
+ipcMain.handle('usage:query', async (_event, payload = {}) => {
+  const settings = modelSettings();
+  if (settings.usageEnabled === false) return { ok: false, error: '用量统计未启用' };
+  try {
+    const res = queryRecords(usageFilePath(userDataPath()), payload || {});
+    return { ok: true, ...res };
+  } catch {
+    return { ok: false, error: '查询用量记录失败' };
+  }
+});
+
+ipcMain.handle('usage:diagnostics', async (_event, payload = {}) => {
+  const settings = modelSettings();
+  if (settings.usageEnabled === false) return { ok: false, error: '用量统计未启用' };
+  try {
+    const { records, skipped } = queryRecords(usageFilePath(userDataPath()), { ...(payload || {}), limit: 50000 });
+    const report = buildDiagnosticReport({
+      records,
+      budgets: budgetRegistry.listSnapshots(),
+      filter: payload || null,
+      includeRecords: Boolean(payload?.includeRecords),
+      redactPaths: payload?.redactPaths !== false,
+    });
+    return { ok: true, report, skipped };
+  } catch {
+    return { ok: false, error: '生成用量诊断报告失败' };
+  }
+});
+
+ipcMain.handle('usage:export', async (_event, payload = {}) => {
+  const settings = modelSettings();
+  if (settings.usageEnabled === false) return { ok: false, error: '用量统计未启用' };
+  try {
+    const { records } = queryRecords(usageFilePath(userDataPath()), { ...(payload || {}), limit: 50000 });
+    const bundle = exportEvidenceBundle({
+      records,
+      budgets: budgetRegistry.listSnapshots(),
+      format: payload?.format === 'csv' ? 'csv' : 'json',
+      filter: payload || null,
+      redactPaths: payload?.redactPaths !== false,
+    });
+    return bundle;
+  } catch {
+    return { ok: false, error: '导出脱敏证据包失败' };
+  }
+});
+
+ipcMain.handle('usage:pricing:resolve', async (_event, payload = {}) => {
+  const settings = modelSettings();
+  const rule = resolveVersionedPricing(
+    String(payload?.model || ''),
+    settings.usagePricing || [],
+    payload?.scope || {},
+    { at: payload?.at, version: payload?.version },
+  );
+  return { ok: true, rule };
+});
+
+ipcMain.handle('budget:list', async (_event, payload = {}) => ({
+  ok: true,
+  budgets: budgetRegistry.listSnapshots(payload || {}),
+}));
+
+ipcMain.handle('budget:get', async (_event, payload = {}) => {
+  const found = budgetRegistry.get(payload?.budgetId || payload);
+  return { ok: true, budget: found ? found.getSnapshot() : null };
+});
+
+ipcMain.handle('budget:create', async (_event, payload = {}) => {
+  try {
+    const created = budgetRegistry.create(payload || {});
+    return { ok: true, budget: created.getSnapshot() };
+  } catch (err) {
+    return { ok: false, code: err?.code || 'BUDGET_INVALID', error: err?.message || '创建预算失败' };
+  }
+});
+
+ipcMain.handle('budget:override', async (_event, payload = {}) => {
+  const found = budgetRegistry.get(payload?.budgetId);
+  if (!found) return { ok: false, code: 'BUDGET_NOT_FOUND', error: '预算实例不存在' };
+  try {
+    const snap = found.grantOverride(payload || {});
+    return { ok: true, budget: snap };
+  } catch (err) {
+    return { ok: false, code: err?.code || 'BUDGET_OVERRIDE_FAILED', error: err?.message || '追加预算失败' };
+  }
+});
+
+ipcMain.handle('budget:abort', async (_event, payload = {}) => {
+  const found = budgetRegistry.get(payload?.budgetId);
+  if (!found) return { ok: false, code: 'BUDGET_NOT_FOUND', error: '预算实例不存在' };
+  const snap = found.abort(payload?.reason || 'user_aborted');
+  return { ok: true, budget: snap };
+});
+
+// --- Phase E10: Unified Background Task Control Plane IPC (isolated from chat:event) ---
+
+let backgroundTaskManager = null;
+
+function broadcastTaskEvent(envelope) {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+        safeSend(win.webContents, 'tasks:event', envelope);
+      }
+    }
+  } catch { /* ignore broadcast failures during shutdown */ }
+}
+
+function getBackgroundTaskManager() {
+  if (backgroundTaskManager) return backgroundTaskManager;
+  const store = createBackgroundTaskStore({
+    userDataPath: userDataPath(),
+    safeStorage,
+  });
+  backgroundTaskManager = createBackgroundTaskManager({
+    store,
+    getSettings: () => modelSettings(),
+    getVerificationManager: () => getEngineeringIpc()?.verification || null,
+    getMcpTaskManager: () => mcpTaskManager || null,
+    getCiWatchManager: () => getEngineeringIpc()?.ciWatches || null,
+    getPtyManager: () => ptyManager || null,
+    onEvent: (envelope) => broadcastTaskEvent(envelope),
+  });
+  return backgroundTaskManager;
+}
+
+ipcMain.handle('tasks:list', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().list(payload || {});
+});
+
+ipcMain.handle('tasks:get', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().get(String(payload?.taskId || ''));
+});
+
+ipcMain.handle('tasks:start', async (event, payload = {}) => {
+  const sender = event.sender;
+  const settings = modelSettings();
+  const kind = String(payload?.kind || '').trim();
+  const startPayload = { ...payload };
+
+  if (kind === 'background_process') {
+    const requestedMode = String(payload?.requestedMode || settings.executionPolicy || 'strict-isolated')
+      .toLowerCase().replace(/_/g, '-');
+    startPayload.requestedMode = requestedMode;
+    const projectRoot = String(payload?.projectPath || '').trim();
+    const cwd = typeof payload?.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : projectRoot;
+    const command = String(payload?.command || '').trim();
+    if (!projectRoot || !command) {
+      return { ok: false, code: 'TASK_INVALID_PARAMS', error: '启动后台进程需要有效的项目路径与命令' };
+    }
+    if (requestedMode === 'host-unconfined') {
+      const hostGrant = await authorizeHostExecution({
+        projectRoot,
+        cwd,
+        command,
+        source: 'background_task',
+        confirm: async (scope) => {
+          if (!sender || sender.isDestroyed()) return false;
+          const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(sender), {
+            type: 'warning',
+            title: '确认启动宿主后台进程（高风险）',
+            message: '即将在宿主机非隔离环境中运行后台命令',
+            detail: `工作目录：${scope?.cwd || cwd}\n命令：${command}\n\n确认仅本次执行生效。`,
+            buttons: ['取消', '确认执行'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          });
+          return res.response === 1;
+        },
+      });
+      if (!hostGrant || !hostGrant.ok) {
+        return { ok: false, code: hostGrant?.code || 'HOST_EXECUTION_DENIED', error: hostGrant?.error || '用户已取消宿主后台进程执行' };
+      }
+      startPayload.hostExecutionGrant = hostGrant.grant;
+    } else if (process.platform === 'win32') {
+      const isoGrant = await authorizeIsolatedExecution({
+        projectRoot,
+        cwd,
+        requestedMode,
+      });
+      if (!isoGrant || !isoGrant.ok) {
+        return { ok: false, code: isoGrant?.code || 'ISOLATION_DENIED', error: isoGrant?.error || '隔离执行授权失败' };
+      }
+      startPayload.isolatedExecutionGrant = isoGrant.grant;
+    }
+  }
+
+  return getBackgroundTaskManager().start(startPayload);
+});
+
+ipcMain.handle('tasks:cancel', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().cancel(String(payload?.taskId || ''), {
+    reason: payload?.reason,
+    graceMs: payload?.graceMs,
+  });
+});
+
+ipcMain.handle('tasks:claim', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().claim(String(payload?.taskId || ''), {
+    claimant: payload?.claimant,
+  });
+});
+
+ipcMain.handle('tasks:ack', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().ack(String(payload?.taskId || ''));
+});
+
+ipcMain.handle('tasks:dismiss', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().dismiss(String(payload?.taskId || ''));
+});
+
+ipcMain.handle('tasks:recheck', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().recheck(String(payload?.taskId || ''));
+});
+
+ipcMain.handle('tasks:logs', async (_event, payload = {}) => {
+  return getBackgroundTaskManager().getLogs(String(payload?.taskId || ''), {
+    tailBytes: payload?.tailBytes,
+  });
+});
+
+ipcMain.handle('tasks:summary', async () => {
+  return getBackgroundTaskManager().summary();
 });

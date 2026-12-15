@@ -12,7 +12,12 @@ const TASK_KINDS = Object.freeze({
   CHAT_RUN: 'chat_run',
   PTY_SESSION: 'pty_session',
   BACKGROUND_JOB: 'background_job',
+  BACKGROUND_PROCESS: 'background_process',
+  BACKGROUND_FETCH: 'background_fetch',
+  BACKGROUND_PARSE: 'background_parse',
   VERIFICATION: 'verification',
+  CI_WATCH: 'ci_watch',
+  MCP_TASK: 'mcp_task',
   SUBAGENT: 'subagent',
   SESSION_COMPACT: 'session_compact',
   MODEL_DIAGNOSTIC: 'model_diagnostic',
@@ -25,6 +30,36 @@ const TASK_STATES = Object.freeze({
   COMPLETED: 'completed',
   FAILED: 'failed',
   CANCELLED: 'cancelled',
+});
+
+const TASK_SUB_STATES = Object.freeze({
+  NORMAL: 'normal',
+  CANCELLING: 'cancelling',
+  INTERRUPTED: 'interrupted',
+  EXPIRED: 'expired',
+  PAUSED_FOR_RESTART: 'paused_for_restart',
+  SUSPENDED: 'suspended',
+});
+
+const RECOVERY_STATES = Object.freeze({
+  NONE: 'none',
+  INTERRUPTED_NO_REPLAY: 'interrupted_no_replay',
+  RESUMABLE_WATCH: 'resumable_watch',
+  REMOTE_RECHECK_REQUIRED: 'remote_recheck_required',
+  ORPHANED: 'orphaned',
+});
+
+const REMOTE_STATES = Object.freeze({
+  LOCAL_ONLY: 'local_only',
+  SYNCED: 'synced',
+  UNCERTAIN: 'uncertain',
+  ABANDONED: 'abandoned',
+});
+
+const CLAIM_STATES = Object.freeze({
+  NOT_APPLICABLE: 'not_applicable',
+  UNCLAIMED: 'unclaimed',
+  CLAIMED: 'claimed',
 });
 
 const CANCEL_REASONS = Object.freeze({
@@ -311,6 +346,10 @@ module.exports = {
   DEFAULT_BUDGETS,
   TASK_KINDS,
   TASK_STATES,
+  TASK_SUB_STATES,
+  RECOVERY_STATES,
+  REMOTE_STATES,
+  CLAIM_STATES,
   CANCEL_REASONS,
   ALLOWED_TRANSITIONS,
   TASK_GATE_STATUS,

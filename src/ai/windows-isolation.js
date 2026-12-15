@@ -166,4 +166,62 @@ function runWindowsIsolated(scope, opts = {}) {
 // E5 reuses only the verified executable/environment, never the E3 execution
 // or ACL setup path. The dedicated native modes return before E3 initialization.
 function getVerifiedNativeLauncher() { return prepareLauncher(); }
-module.exports = { getWindowsIsolationStatus, authorizeIsolatedExecution, isIsolatedExecutionGrant, consumeIsolatedExecutionGrant, runWindowsIsolated, recoverNativeIsolation, getVerifiedNativeLauncher, helperEnvironment };
+function ptyIdentityOf(request = {}) {
+  const { verifyPathSandbox } = require('./os-isolation');
+  const shell = request.shell === 'cmd' ? 'cmd' : request.shell === 'powershell' || !request.shell ? 'powershell' : '';
+  if (!shell) throw failure('PTY_INVALID_PARAMS', '不支持的 PTY Shell');
+  const checked = verifyPathSandbox(request.projectRoot, request.cwd || '.');
+  const canonical = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
+  const objectIdentity = (value) => { const stat = fs.statSync(value, { bigint: true }); return stat.dev.toString() + ':' + stat.ino.toString(); };
+  const sessionId = String(request.sessionId || '');
+  const projectId = String(request.projectId || '');
+  if (!sessionId || !projectId) throw failure('PTY_INVALID_PARAMS', '隔离 PTY 缺少会话或项目绑定');
+  const scope = {
+    projectRoot: checked.canonicalRoot,
+    cwd: checked.canonicalTarget,
+    shell,
+    sessionId,
+    projectId,
+    rootObject: objectIdentity(checked.canonicalRoot),
+    cwdObject: objectIdentity(checked.canonicalTarget),
+  };
+  const physicalCache = fs.existsSync(cacheBase) ? fs.realpathSync.native(cacheBase) : path.resolve(cacheBase);
+  const a = canonical(scope.projectRoot), b = canonical(physicalCache);
+  if (a === b || b.startsWith(a + path.sep) || a.startsWith(b + path.sep)) throw failure('ISOLATION_BOUNDARY_OVERLAP', '工作区不能包含隔离运行时的私有目录');
+  return scope;
+}
+
+const ptyGrants = new WeakMap();
+
+async function authorizeIsolatedPty(options = {}) {
+  if (!getWindowsIsolationStatus().available) throw failure('PTY_ISOLATION_UNAVAILABLE', 'Windows 原生隔离后端不可用；不能静默退回宿主执行');
+  const scope = ptyIdentityOf(options);
+  const selectedPolicy = String(options.policyLevel || 'strict-isolated').toLowerCase().replace(/_/g, '-');
+  if (!['strict-isolated', 'workspace-write'].includes(selectedPolicy)) throw failure('PTY_INVALID_PARAMS', '隔离 PTY 仅支持 strict-isolated 或 workspace-write');
+  if (options.signal?.aborted) throw failure('ABORTED', '已停止');
+  if (typeof options.confirm !== 'function' || !(await options.confirm(Object.freeze({
+    ...scope,
+    executionMode: selectedPolicy,
+    isolated: true,
+    networkPolicy: 'deny-all',
+  })))) {
+    throw failure('ISOLATED_EXECUTION_REQUIRES_CONFIRMATION', '未获得本次隔离 PTY 启动确认');
+  }
+  if (options.signal?.aborted) throw failure('ABORTED', '已停止');
+  const grant = Object.freeze(Object.create(null));
+  ptyGrants.set(grant, { scope, executionMode: selectedPolicy, expiresAt: Date.now() + ttlMs });
+  return grant;
+}
+
+function consumeIsolatedPtyGrant(grant, request) {
+  if (!grant || !ptyGrants.has(grant)) return null;
+  const record = ptyGrants.get(grant);
+  ptyGrants.delete(grant);
+  const scope = ptyIdentityOf(request);
+  if (Date.now() >= record.expiresAt || Object.keys(scope).some((key) => scope[key] !== record.scope[key])) {
+    throw failure('PTY_ISOLATION_UNAVAILABLE', '隔离 PTY 授权已失效或与本次请求不匹配');
+  }
+  return { ...record.scope, executionMode: record.executionMode, cacheBase, journalDirectory };
+}
+
+module.exports = { getWindowsIsolationStatus, authorizeIsolatedExecution, isIsolatedExecutionGrant, consumeIsolatedExecutionGrant, authorizeIsolatedPty, consumeIsolatedPtyGrant, runWindowsIsolated, recoverNativeIsolation, getVerifiedNativeLauncher, helperEnvironment };

@@ -75,7 +75,7 @@ describe('D.3 preload and main-process integration', () => {
   it('meters the accepted single-shot route through the bound model exactly once', () => {
     const singleShot = section(main, '// Fallback single-shot', 'if (signal.aborted) throwAborted();');
     assert.equal(countOf(singleShot, 'boundModelChat('), 1);
-    assert.match(singleShot, /boundModelChat\(modelBinding,\s*settings,\s*\{\s*signal,\s*onUsage:\s*emit\s*\}\)\s*\(\s*\{/);
+    assert.match(singleShot, /boundModelChat\(modelBinding,\s*settings,\s*\{\s*signal,\s*onUsage:\s*emit,\s*operationBudget:\s*lease\.operationBudget\s*\}\)\s*\(\s*\{/);
     assert.doesNotMatch(singleShot, /\b(?:chatCompletionMessage|buildUsageEvent|buildModelUsageEvent)\s*\(/);
     assert.match(singleShot, /if\s*\(settings\.mode\s*===\s*['"]api['"]\)/);
     assert.match(singleShot, /if\s*\(!content\)[^;\n]*\bMODEL_EMPTY_RESPONSE\b/);
@@ -84,10 +84,10 @@ describe('D.3 preload and main-process integration', () => {
 
     const bound = section(main, 'function boundModelChat(binding, settings,', 'function assistantPermissionsRevoked(');
     assert.equal(countOf(bound, 'createModelChatFunction('), 1);
-    assert.match(bound, /createModelChatFunction\(\s*\{\s*binding,\s*signal,\s*kind,/);
+    assert.match(bound, /createModelChatFunction\(\s*\{\s*binding,\s*signal,\s*kind,\s*operationBudget,/);
     assert.match(bound, /resolveCredential:\s*\(accepted\)\s*=>\s*getModelIpc\(\)\.resolveCredential\(accepted\)/);
     assert.equal(countOf(bound, 'buildModelUsageEvent('), 1);
-    assert.match(bound, /buildModelUsageEvent\(\s*\{\s*binding,\s*settings,\s*attempt,\s*kind\s*\}\)/);
+    assert.match(bound, /buildModelUsageEvent\(\s*\{\s*binding,\s*settings,\s*attempt,\s*kind,\s*\.\.\.\(operationBudget\?\.attachmentSummary\s*\?\s*\{\s*attachmentSummary:\s*\{\s*\.\.\.operationBudget\.attachmentSummary,\s*contextLimit:\s*operationBudget\.contextLimit\s*\}\s*\}\s*:\s*\{\}\)\s*\}\)/);
     assert.match(bound, /if\s*\(!usage\)\s*return/);
     assert.equal(countOf(bound, 'onUsage(usage)'), 1);
     assert.equal(countOf(bound, 'persistUsageEvent('), 1);

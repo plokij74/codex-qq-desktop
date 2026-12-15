@@ -323,6 +323,18 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
 
     if (ctx.signal?.aborted) throw makeAbortedError();
 
+    const parentBudget = ctx.extensions?.runBudget || null;
+    let releaseBudgetSlot = null;
+    let childBudget = null;
+    if (parentBudget) {
+      releaseBudgetSlot = parentBudget.acquireSubagentSlot(subagentId);
+      childBudget = parentBudget.createChildBudget({
+        scope: 'subagent',
+        scopeId: subagentId,
+        limits: ctx.settings?.subagentBudgetDefaults || {},
+      });
+    }
+
     ctx.onEvent?.({
       type: AGENT_EVENTS.SUBAGENT_START,
       subagentId,
@@ -336,6 +348,12 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
       const modelBinding = modelBindingFor(ctx);
       let chatFn;
       const extensions = childExtensions(ctx.extensions);
+      extensions.subagentId = subagentId;
+      extensions.attribution = {
+        ...(ctx.extensions?.attribution && typeof ctx.extensions.attribution === 'object' ? ctx.extensions.attribution : {}),
+        subagentId,
+      };
+      if (childBudget) extensions.runBudget = childBudget;
       if (modelBinding != null) {
         chatFn = await ctx.extensions.createBoundChat(kind, { signal: ctx.signal });
         if (typeof chatFn !== 'function' || chatFn === ctx.chatFn || boundChatFunctions.has(chatFn)) {
@@ -417,6 +435,10 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
       });
       if (err?.code === 'ABORTED') throw err;
       return { ok: false, kind, subagentId, error: msg, ...details };
+    } finally {
+      if (typeof releaseBudgetSlot === 'function') {
+        try { releaseBudgetSlot(); } catch {}
+      }
     }
   }
 

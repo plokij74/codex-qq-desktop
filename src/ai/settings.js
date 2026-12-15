@@ -22,6 +22,19 @@ const DEFAULT_SETTINGS = {
   terminalEnabled: false,
   terminalRequireConfirm: true,
   terminalTimeoutMs: 60000,
+  // Phase E9 PTY interactive terminal
+  ptyDefaultShell: 'powershell', // 'powershell' | 'cmd'
+  ptyMaxConcurrentPerWindow: 4, // clamp 1..8
+  ptyScrollbackBytes: 524288, // clamp 65536..2097152 (512 KiB)
+  ptyIdleTimeoutMs: 0, // 0 = disabled, or clamp 300000..7200000 (5..120 min)
+  ptyPasteConfirmThreshold: 1024, // clamp 128..16384 chars
+  // Phase E10 background tasks & recovery
+  backgroundTasks: {
+    maxConcurrent: 4,
+    maxHistory: 300,
+    defaultTimeoutMs: 300000,
+    ciWatchPersistEnabled: true,
+  },
   // Phase C.1 orchestration
   defaultAgentMode: 'agent', // plan | agent — only seeds new sessions
   verifyCommand: '', // empty = auto-detect; 'none' or '-' disables
@@ -58,11 +71,25 @@ const DEFAULT_SETTINGS = {
   webTimeoutMs: 15000, // clamp 3000..60000
   webMaxBytes: 524288, // clamp 32768..4194304
   webMaxChars: 15000, // clamp 1000..50000
+  // Phase E8 keyword web search
+  webSearchEnabled: false,
+  webSearchProvider: 'tavily', // 'tavily' | 'brave' | 'searxng'
+  webSearchEndpoint: '',
+  webSearchRequireConfirm: true,
+  webSearchMaxResults: 5, // clamp 1..10
+  webSearchTimeoutMs: 15000, // clamp 3000..30000
+  webSearchSecretRef: '',
+  webSearchApiKeyConfigured: false,
+  webSearchCostPerQuery: null,
   // Phase D.3 usage metering
   usageEnabled: true,
   usageMaxRecords: 5000, // clamp 500..50000
   usagePricing: [], // { modelPrefix, inputPerM, outputPerM }[]，上限 20 行
   usageCurrency: '$',
+  // Phase E11 usage pricing version & budget defaults
+  usagePricingVersion: 'v1',
+  usageBudgetDefaults: {},
+  subagentBudgetDefaults: {},
   // Phase D.11 engineering
   codeIndexEnabled: true,
   ciWatchSystemNotifications: false,
@@ -163,6 +190,28 @@ function sanitizePricing(list) {
       // Unknown/invalid optional prices must not silently become a free price (0).
       if (Number.isFinite(value) && value >= 0 && value <= 10000) normalized[key] = value;
     }
+    // Phase E11 optional versioned & multimodal pricing fields (omitted unless explicitly set)
+    for (const key of ['cacheReadPerM', 'cacheCreationPerM', 'imagePerUnit', 'audioPerMin', 'toolPerCall']) {
+      const raw = row[key];
+      const value = typeof raw === 'number' || typeof raw === 'string' && raw.trim() ? Number(raw) : NaN;
+      if (Number.isFinite(value) && value >= 0 && value <= 10000) normalized[key] = value;
+    }
+    if (typeof row.ruleId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(row.ruleId.trim())) {
+      normalized.ruleId = row.ruleId.trim();
+    }
+    if (typeof row.pricingVersion === 'string' && row.pricingVersion.trim()) {
+      normalized.pricingVersion = row.pricingVersion.trim().slice(0, 32);
+    }
+    if (typeof row.currency === 'string' && row.currency.trim()) {
+      normalized.currency = row.currency.trim().slice(0, 4);
+    }
+    for (const tsKey of ['effectiveFrom', 'effectiveTo']) {
+      const raw = row[tsKey];
+      if (raw !== undefined && raw !== null && raw !== '') {
+        const parsed = typeof raw === 'number' ? raw : Date.parse(String(raw));
+        if (Number.isFinite(parsed) && parsed > 0) normalized[tsKey] = Math.floor(parsed);
+      }
+    }
     out.push(normalized);
     if (out.length >= PRICING_ROWS_MAX) break;
   }
@@ -170,6 +219,9 @@ function sanitizePricing(list) {
 }
 
 /** Phase D.3: normalize web settings in place; shared by load/save and main. */
+const WEB_SEARCH_PROVIDERS = new Set(['tavily', 'brave', 'searxng']);
+const WEB_SEARCH_SECRET_KEY = 'web_search_api_key';
+const WEB_SEARCH_SECRET_REF = 'sec_web_search_api_key';
 function clampWebSettings(s) {
   s.webEnabled = s.webEnabled === true;
   s.webRequireConfirm = s.webRequireConfirm !== false;
@@ -178,7 +230,31 @@ function clampWebSettings(s) {
   s.webTimeoutMs = clampInt(s.webTimeoutMs, 3000, 60000, 15000);
   s.webMaxBytes = clampInt(s.webMaxBytes, 32768, 4194304, 524288);
   s.webMaxChars = clampInt(s.webMaxChars, 1000, 50000, 15000);
+  // Phase E8 web search
+  s.webSearchEnabled = s.webSearchEnabled === true;
+  s.webSearchProvider = WEB_SEARCH_PROVIDERS.has(s.webSearchProvider) ? s.webSearchProvider : 'tavily';
+  s.webSearchEndpoint = String(s.webSearchEndpoint || '').trim().slice(0, 500);
+  s.webSearchRequireConfirm = s.webSearchRequireConfirm !== false;
+  s.webSearchMaxResults = clampInt(s.webSearchMaxResults, 1, 10, 5);
+  s.webSearchTimeoutMs = clampInt(s.webSearchTimeoutMs, 3000, 30000, 15000);
+  s.webSearchSecretRef = s.webSearchSecretRef === WEB_SEARCH_SECRET_REF ? WEB_SEARCH_SECRET_REF : '';
+  s.webSearchApiKeyConfigured = s.webSearchApiKeyConfigured === true;
+  const cost = Number(s.webSearchCostPerQuery);
+  s.webSearchCostPerQuery = (s.webSearchCostPerQuery !== null && s.webSearchCostPerQuery !== '' && Number.isFinite(cost) && cost >= 0 && cost <= 10)
+    ? cost
+    : null;
+  delete s.webSearchApiKey;
+  delete s.clearWebSearchApiKey;
   return s;
+}
+
+function resolveWebSearchApiKey(userDataPath, options = {}) {
+  const manager = options.secretManager || getOrCreateSecretManager(userDataPath);
+  try {
+    return manager.getSecret(WEB_SEARCH_SECRET_KEY) || '';
+  } catch {
+    return '';
+  }
 }
 
 /** Phase D.3: normalize usage settings in place; shared by load/save and main. */
@@ -187,6 +263,28 @@ function clampUsageSettings(s) {
   s.usageMaxRecords = clampInt(s.usageMaxRecords, 500, 50000, 5000);
   s.usagePricing = sanitizePricing(s.usagePricing);
   s.usageCurrency = String(s.usageCurrency ?? '$').slice(0, 4) || '$';
+  if (typeof s.usagePricingVersion === 'string' && s.usagePricingVersion.trim()) {
+    s.usagePricingVersion = s.usagePricingVersion.trim().slice(0, 32);
+  } else if (Object.hasOwn(s, 'usagePricingVersion')) {
+    s.usagePricingVersion = 'v1';
+  }
+  for (const bKey of ['usageBudgetDefaults', 'subagentBudgetDefaults']) {
+    if (s[bKey] && typeof s[bKey] === 'object' && !Array.isArray(s[bKey])) {
+      const clean = {};
+      for (const nk of ['maxTokens', 'maxSteps', 'maxToolCalls', 'maxDurationMs', 'maxConcurrentSubagents']) {
+        const n = Number(s[bKey][nk]);
+        if (Number.isFinite(n) && n > 0) clean[nk] = Math.floor(n);
+      }
+      const mc = Number(s[bKey].maxCost);
+      if (Number.isFinite(mc) && mc > 0) clean.maxCost = Math.round(mc * 1e6) / 1e6;
+      const wr = Number(s[bKey].warnRatio);
+      if (Number.isFinite(wr) && wr > 0 && wr < 1) clean.warnRatio = wr;
+      if (['pause_confirm', 'hard_stop', 'warn_only'].includes(s[bKey].onExceed)) clean.onExceed = s[bKey].onExceed;
+      s[bKey] = clean;
+    } else if (Object.hasOwn(s, bKey)) {
+      s[bKey] = {};
+    }
+  }
   return s;
 }
 
@@ -390,6 +488,16 @@ function normalizeCleanupJournal(value) {
   return [...new Set(value)];
 }
 
+function clampPtySettings(s) {
+  s.ptyDefaultShell = s.ptyDefaultShell === 'cmd' ? 'cmd' : 'powershell';
+  s.ptyMaxConcurrentPerWindow = clampInt(s.ptyMaxConcurrentPerWindow, 1, 8, DEFAULT_SETTINGS.ptyMaxConcurrentPerWindow);
+  s.ptyScrollbackBytes = clampInt(s.ptyScrollbackBytes, 65536, 2097152, DEFAULT_SETTINGS.ptyScrollbackBytes);
+  const idle = Number(s.ptyIdleTimeoutMs);
+  s.ptyIdleTimeoutMs = !Number.isFinite(idle) || idle <= 0 ? 0 : Math.max(300000, Math.min(7200000, Math.floor(idle)));
+  s.ptyPasteConfirmThreshold = clampInt(s.ptyPasteConfirmThreshold, 128, 16384, DEFAULT_SETTINGS.ptyPasteConfirmThreshold);
+  return s;
+}
+
 function normalizeSettings(settings) {
   settings.exploreMaxParallel = clampExploreMaxParallel(settings.exploreMaxParallel);
   // Only main-owned disk snapshots and picker-validated IPC data can grant roots.
@@ -400,6 +508,7 @@ function normalizeSettings(settings) {
   clampWebSettings(settings);
   clampUsageSettings(settings);
   clampVerificationSettings(settings);
+  clampPtySettings(settings);
   return clampMcpD10Settings(settings);
 }
 
@@ -518,6 +627,11 @@ function loadSettings(userDataPath, options = {}) {
   }
   projectLegacyAliases(merged, manager, options);
   registerSettingsSecrets(merged, manager);
+  try {
+    merged.webSearchApiKeyConfigured = Boolean(merged.webSearchSecretRef && manager.hasSecret(WEB_SEARCH_SECRET_KEY));
+  } catch {
+    merged.webSearchApiKeyConfigured = false;
+  }
   return merged;
 }
 
@@ -550,13 +664,34 @@ function saveSettings(userDataPath, partial, options = {}) {
     initialKey = resolveLegacyApiKeyEnabled(options) && typeof incoming.apiKey === 'string' ? incoming.apiKey.trim() : '';
     registry = createModelRegistry({ ...DEFAULT_SETTINGS, ...incoming, secretRef: initialKey ? 'sec_main_api_key' : '', apiKeyConfigured: Boolean(initialKey), apiKey: initialKey });
   }
+  const incomingWebSearchApiKey = typeof incoming.webSearchApiKey === 'string' ? incoming.webSearchApiKey.trim() : '';
+  const clearWebSearchApiKey = incoming.clearWebSearchApiKey === true;
+  delete incoming.webSearchApiKey;
+  delete incoming.clearWebSearchApiKey;
   for (const alias of ['baseUrl', 'model', 'apiKey', 'apiKeyConfigured', 'apiKeyUnavailable', 'secretRef']) delete incoming[alias];
   const next = normalizeSettings({ ...current, ...incoming, modelRegistry: registry });
+  if (clearWebSearchApiKey) {
+    try { manager.deleteSecret(WEB_SEARCH_SECRET_KEY); } catch {}
+    next.webSearchSecretRef = '';
+    next.webSearchApiKeyConfigured = false;
+  } else if (incomingWebSearchApiKey) {
+    manager.registerSecret?.(incomingWebSearchApiKey, 'WEB_SEARCH_CREDENTIAL');
+    manager.setSecret(WEB_SEARCH_SECRET_KEY, incomingWebSearchApiKey, { label: 'Web Search API key' });
+    next.webSearchSecretRef = WEB_SEARCH_SECRET_REF;
+    next.webSearchApiKeyConfigured = true;
+  } else {
+    try {
+      next.webSearchApiKeyConfigured = Boolean(next.webSearchSecretRef && manager.hasSecret(WEB_SEARCH_SECRET_KEY));
+    } catch {
+      next.webSearchApiKeyConfigured = false;
+    }
+  }
   registerSettingsSecrets(next, manager);
   if (initialKey) storeLegacyPlaintext(initialKey, manager);
   const previousServers = readSettingsDisk(file).parsed.mcpServers;
   const diskCopy = projectLegacyAliases({ ...next, mcpServers: protectMcpServers(next.mcpServers, previousServers, manager) }, manager, { resolveLegacyApiKey: false });
   delete diskCopy.apiKey;
+  delete diskCopy.webSearchApiKey;
   writeSettingsFile(file, diskCopy);
   retireMcpCredentials(previousServers, diskCopy.mcpServers, manager);
   return projectLegacyAliases(next, manager, options);
@@ -577,8 +712,10 @@ module.exports = {
   clampMcpD10Settings,
   normalizeVerificationProfile,
   clampVerificationSettings,
+  clampPtySettings,
   VERIFICATION_PROFILE_LIMIT,
   VERIFICATION_PROFILE_PROJECT_LIMIT,
   sanitizePricing,
   normalizeDomainList,
+  resolveWebSearchApiKey,
 };

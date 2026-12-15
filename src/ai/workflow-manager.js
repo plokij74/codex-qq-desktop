@@ -337,6 +337,7 @@ class WorkflowManager {
       started = await this.startVerification({
         projectPath: run.projectPath,
         profileId: node.profileId,
+        workflowRunRef: run.workflowRunRef,
         settings: run.permission.settings,
         permissionGate: run.permission.permissionGate,
         sessionKey: run.permission.sessionKey,

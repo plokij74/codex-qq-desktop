@@ -137,6 +137,24 @@ function evaluateToolExecution(toolName, args = {}, context = {}) {
     }
   }
 
+  // 3b. Network search tool (SearXNG custom endpoint check)
+  if (toolName === 'web_search' && context.webSearchProvider === 'searxng' && context.webSearchEndpoint) {
+    const check = checkOutboundPolicy(context.webSearchEndpoint, {
+      allowPrivate: false,
+      allow: [],
+      deny: [],
+    });
+    if (!check.allowed) {
+      return {
+        allowed: false,
+        requiresElevation: true,
+        code: check.code || 'SECURITY_OUTBOUND_BLOCKED',
+        reason: `搜索端点出站被拦截: ${check.reason || '不允许访问内部或元数据地址'}`,
+        url: context.webSearchEndpoint,
+      };
+    }
+  }
+
   return {
     allowed: true,
     policyLevel,

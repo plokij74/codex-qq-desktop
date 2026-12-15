@@ -12,6 +12,7 @@ const {
   countCodePoints, prefixCodePoints, sanitizeName, normalizeRelativePath,
   normalizeLineRange, parseBoundedJson, canonicalBase64Length, createAttachmentBudget,
 } = require('./attachment-contract');
+const { E7_LIMITS } = require('./document-contract');
 
 const applicationBudget = createAttachmentBudget();
 let activeNativeOperation = false;
@@ -292,7 +293,7 @@ function createAttachmentReader({ protectedPaths = [], budget = applicationBudge
   async function capture(grant, options = {}) {
     assertFields(options, ['signal', 'work', 'maxBytes']);
     const record = sourceRequest(grant);
-    const maxBytes = checkedInteger(options.maxBytes ?? LIMITS.MAX_FILE_BYTES, { min: 0, max: LIMITS.MAX_FILE_BYTES, code: 'ATTACHMENT_FILE_LIMIT' });
+    const maxBytes = checkedInteger(options.maxBytes ?? LIMITS.MAX_FILE_BYTES, { min: 0, max: E7_LIMITS.MAX_MEDIA_BYTES, code: 'ATTACHMENT_FILE_LIMIT' });
     return budget.withWork(options, async work => {
       const result = await invoke({ mode: 'capture', operation: 'read', path: record.path, root: record.root, rootIdentity: record.rootIdentity || '', expectedIdentity: record.identity || '', expectedAncestors: record.ancestors || [], expectedDigest: record.rawDigest || '', protectedPaths: protectedRoots, maxBytes }, { ...options, work });
       let release;
@@ -324,9 +325,9 @@ function createAttachmentReader({ protectedPaths = [], budget = applicationBudge
   function createManagedFile(scope, options = {}) {
     const checked = requireScope(scope); assertFields(options, ['kind', 'locator', 'expectedIdentity']);
     const kind = options.kind;
-    if (!['blob', 'manifest', 'temporary'].includes(kind)) throw failure('ATTACHMENT_REFERENCE_INVALID');
-    const locator = options.locator ?? (kind === 'manifest' ? 'manifest.enc.json' : crypto.randomBytes(16).toString('hex') + '.enc.json');
-    if (kind === 'manifest' ? locator !== 'manifest.enc.json' : kind === 'temporary' ? !/^\.stage-[a-f0-9]{32}\.enc\.json$/.test(locator) : !/^[a-f0-9]{32}\.enc\.json$/.test(locator)) throw failure('ATTACHMENT_REFERENCE_INVALID');
+    if (!['blob', 'manifest', 'backup', 'temporary'].includes(kind)) throw failure('ATTACHMENT_REFERENCE_INVALID');
+    const locator = options.locator ?? (kind === 'manifest' ? 'manifest.enc.json' : kind === 'backup' ? 'manifest.v1.backup.enc.json' : crypto.randomBytes(16).toString('hex') + '.enc.json');
+    if (kind === 'manifest' ? locator !== 'manifest.enc.json' : kind === 'backup' ? locator !== 'manifest.v1.backup.enc.json' : kind === 'temporary' ? !/^\.stage-[a-f0-9]{32}\.enc\.json$/.test(locator) : !/^[a-f0-9]{32}\.enc\.json$/.test(locator)) throw failure('ATTACHMENT_REFERENCE_INVALID');
     if (options.expectedIdentity !== undefined && !nativeIdentity(options.expectedIdentity)) throw failure('ATTACHMENT_REFERENCE_INVALID');
     const file = Object.freeze({}); files.set(file, { scope, kind, locator, identity: options.expectedIdentity, rootIdentity: checked.rootIdentity }); return file;
   }

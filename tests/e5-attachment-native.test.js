@@ -214,9 +214,9 @@ nativeTest('E5 native: copied integrity-chain fixtures reject changed source, ex
   const f = fixture('integrity-fixture'); const ai = path.join(f.root, 'src', 'ai'), directory = path.join(f.root, 'src', 'native', 'windows-isolation'); fs.mkdirSync(ai, { recursive: true }); fs.mkdirSync(directory, { recursive: true });
   fs.copyFileSync(require.resolve('../src/ai/native-isolation-build'), path.join(ai, 'native-isolation-build.js'));
   const build = inspectNativeBuild(), originalDir = path.dirname(build.executablePath);
-  for (const name of ['Launcher.cs', 'Launcher.exe', 'Launcher.manifest.json']) fs.copyFileSync(path.join(originalDir, name), path.join(directory, name));
+  for (const name of ['Launcher.cs', 'ImageDecoder.cs', 'Launcher.exe', 'Launcher.manifest.json']) fs.copyFileSync(path.join(originalDir, name), path.join(directory, name));
   const copied = require(path.join(ai, 'native-isolation-build.js')); assert.equal(copied.inspectNativeBuild().available, true);
-  for (const name of ['Launcher.cs', 'Launcher.exe', 'Launcher.manifest.json']) {
+  for (const name of ['Launcher.cs', 'ImageDecoder.cs', 'Launcher.exe', 'Launcher.manifest.json']) {
     const target = path.join(directory, name); fs.appendFileSync(target, 'synthetic tamper'); const result = copied.inspectNativeBuild(); assert.equal(result.available, false); assert.ok(['Native launcher integrity check failed', 'Native launcher has not been built'].includes(result.reason)); fs.copyFileSync(path.join(originalDir, name), target);
   }
 });

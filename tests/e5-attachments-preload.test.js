@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/preload.js'), 'utf8');
-const methods = ['registerSession', 'restoreSession', 'chooseExternal', 'proposeDrop', 'captureProjectRefs', 'list', 'prepareSend', 'previewPage', 'remove', 'deleteCopy', 'cancel', 'cacheStatus', 'clearCache'];
+const methods = ['registerSession', 'restoreSession', 'chooseExternal', 'proposeDrop', 'captureProjectRefs', 'list', 'prepareSend', 'previewPage', 'previewImage', 'inspectArchive', 'extractArchive', 'runOcr', 'remove', 'deleteCopy', 'cancel', 'cacheStatus', 'clearCache'];
 const envelope = { sessionId: 'offline-session', attachmentSessionBindingId: 'window-grant', clientRequestId: 'offline-request' };
 class FixtureFile { constructor(name, nativePath) { this.name = name; this.nativePath = nativePath; this.path = 'C:\\forged\\renderer-path.txt'; } }
 function harness() {
@@ -21,7 +21,7 @@ function harness() {
   return { api: exposed, calls, extracted };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
-test('production preload exposes exactly the frozen asynchronous E5 attachment methods, never FS/blob ports', async () => {
+test('production preload exposes frozen asynchronous E5/E6 attachment methods, never generic FS/blob ports', async () => {
   const h = harness();
   assert.ok(h.api.attachments, 'E5 attachments bridge must exist');
   assert.deepEqual(Object.keys(h.api.attachments).sort(), [...methods].sort());

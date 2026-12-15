@@ -35,16 +35,30 @@ class CiWatchManager {
     this.canonicalPath = options.canonicalPath || canonicalProjectPath;
     this.projectKey = options.projectKey || projectKey;
     this.onEvent = options.onEvent || (() => {});
+    this.store = options.store || null;
     this.records = new Map();
     this.expectations = new Map();
     this.hostCooldowns = new Map();
     this.closed = false;
     this.suspended = false;
+    this._preparedForShutdown = false;
+  }
+
+  _persist() {
+    if (!this.store || typeof this.store.save !== 'function') return;
+    try {
+      this.store.save({
+        watches: [...this.records.values()],
+        expectations: [...this.expectations.entries()],
+        hostCooldowns: [...this.hostCooldowns.entries()].filter(([, until]) => until > this.now()),
+      });
+    } catch {}
   }
 
   _active(record) { return !this.closed && this.records.get(record.watchRef) === record && ACTIVE.has(record.status); }
   _emit(record, reason, notify = false) {
     record.revision++;
+    this._persist();
     try { this.onEvent({ type: 'engineering:ci-watch:event', ...publicWatch(record), reason, notify }); } catch {}
   }
   _prune() {
@@ -116,6 +130,27 @@ class CiWatchManager {
     const key = this.projectKey(root);
     return { ok: true, projectKey: key, watches: [...this.records.values()].filter((r) => r.projectKey === key)
       .sort((a, b) => b.createdAt - a.createdAt).map((r) => publicWatch(r, { detail: true })) };
+  }
+  listAll() {
+    return [...this.records.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((r) => ({ ...publicWatch(r, { detail: true }), projectPath: r.projectPath, pausedForRestart: r.pausedForRestart === true }));
+  }
+  getByRef(ref) {
+    const r = validWatchRef(ref) ? this.records.get(ref) : null;
+    return r ? { ...publicWatch(r, { detail: true }), projectPath: r.projectPath, pausedForRestart: r.pausedForRestart === true } : null;
+  }
+  stopByRef(ref) {
+    const r = validWatchRef(ref) ? this.records.get(ref) : null;
+    if (!r) return error('CI_WATCH_NOT_FOUND');
+    this._finish(r, 'stopped');
+    return { ok: true, watch: publicWatch(r, { detail: true }) };
+  }
+  ackByRef(ref) {
+    const r = validWatchRef(ref) ? this.records.get(ref) : null;
+    if (!r) return error('CI_WATCH_NOT_FOUND');
+    if (r.unread) { r.unread = false; this._emit(r, 'read'); }
+    return { ok: true, watch: publicWatch(r, { detail: true }) };
   }
   _find(projectPath, ref) {
     const root = this.canonicalPath(projectPath);
@@ -308,8 +343,99 @@ class CiWatchManager {
       else { this._schedule(r, 0); this._emit(r, 'resumed'); }
     }
   }
+  restoreAtStartup(options = {}) {
+    if (!this.store || typeof this.store.load !== 'function') {
+      return { ok: true, restored: 0, resumed: 0, expired: 0, removed: 0, corrupted: false, storageMode: 'memory-only' };
+    }
+    const loaded = this.store.load();
+    const knownKeys = Array.isArray(options.projects) && options.projects.length > 0
+      ? new Set(options.projects.map((p) => {
+          const root = this.canonicalPath(typeof p === 'string' ? p : p?.path);
+          return root ? this.projectKey(root) : null;
+        }).filter(Boolean))
+      : null;
+
+    this.records.clear();
+    this.expectations.clear();
+    this.hostCooldowns.clear();
+
+    for (const pair of loaded.expectations || []) {
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && pair[1] && typeof pair[1] === 'object') {
+        if (this.now() - (pair[1].createdAt || 0) < EXPECTATION_TTL_MS) {
+          this.expectations.set(pair[0], pair[1]);
+        }
+      }
+    }
+    for (const pair of loaded.hostCooldowns || []) {
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && Number.isFinite(pair[1]) && pair[1] > this.now()) {
+        this.hostCooldowns.set(pair[0], pair[1]);
+      }
+    }
+
+    let resumed = 0;
+    let expired = 0;
+    let removed = 0;
+    for (const record of loaded.watches || []) {
+      this.records.set(record.watchRef, record);
+      if (!ACTIVE.has(record.status)) continue;
+      record.pausedForRestart = false;
+      const root = this.canonicalPath(record.projectPath);
+      const projectValid = Boolean(root) && (!knownKeys || knownKeys.has(this.projectKey(root)));
+      if (!projectValid) {
+        this._finish(record, 'stopped', 'CI_WATCH_PROJECT_REMOVED');
+        removed++;
+        continue;
+      }
+      if (this.now() >= record.deadlineAt) {
+        this._expire(record);
+        expired++;
+        continue;
+      }
+      const remainingMs = Math.max(0, record.deadlineAt - this.now());
+      record.deadlineTimer = this.setTimer(() => this._expire(record), remainingMs);
+      record.deadlineTimer?.unref?.();
+      this._schedule(record, 0);
+      this._emit(record, 'restored');
+      resumed++;
+    }
+    this._prune();
+    this._persist();
+    return {
+      ok: loaded.ok,
+      code: loaded.code || null,
+      restored: this.records.size,
+      resumed,
+      expired,
+      removed,
+      corrupted: loaded.corrupted === true,
+      backupPath: loaded.backupPath || null,
+      storageMode: loaded.storageMode,
+    };
+  }
+  prepareForShutdown() {
+    this._preparedForShutdown = true;
+    for (const r of this.records.values()) {
+      this.clearTimer(r.timer);
+      this.clearTimer(r.deadlineTimer);
+      r.nextPollAt = null;
+      r.abort?.abort();
+      if (ACTIVE.has(r.status)) {
+        r.pausedForRestart = true;
+        r.stableFingerprint = '';
+        r.stableSince = null;
+      }
+    }
+    this._persist();
+    this.closed = true;
+  }
   close() {
+    if (this._preparedForShutdown) {
+      this.closed = true;
+      this.expectations.clear(); this.hostCooldowns.clear(); this.records.clear();
+      return;
+    }
     for (const r of this.records.values()) this._finish(r, 'stopped', 'CI_WATCH_APP_CLOSED');
+    this._persist();
     this.closed = true;
     this.expectations.clear(); this.hostCooldowns.clear(); this.records.clear();
   }

@@ -18,6 +18,10 @@ test('G04 finalized Plan creates its request ledger before invoke, without a pre
   const ctx = {
     sessions: [session], activeSessionId: 's', chatState: state, pendingChatRequests: new Map(), sending: false, chatRun: null,
     modelManager: { getState: () => ({ revision: 4 }) }, sessionProject: () => null,
+    // Approval unit fixture already has a persisted text-only draft; attachment UI is tested separately.
+    persistActiveDraft: () => ({ ok: true }),
+    currentAttachmentRefs: current => state.draftsBySession[current.id].attachmentRefs,
+    sessionAgentMode: current => current.agentMode || 'agent',
     window: { E4ChatState: chat, codex: { messageSchema: schema, approvePlan: async payload => {
       const entry = ctx.pendingChatRequests.get(payload.clientRequestId);
       assert.ok(entry); assert.equal(entry.planId, 'p'); assert.equal(ctx.chatRun, null);
@@ -34,7 +38,8 @@ test('G04 finalized Plan creates its request ledger before invoke, without a pre
     rejectChatEntry: () => { throw new Error('Unexpected Plan refusal'); }, toast() {}, saveState() {}, renderMessages() {}, renderLeftDynamic() {}, Date,
   };
   vm.createContext(ctx);
-  vm.runInContext(extract('async function approvePlanFromCard(', '\nfunction renderVerifyStrip'), ctx);
+  vm.runInContext(extract('async function approvePlanFromCard(', '\nfunction renderVerifyStrip')
+    + extract('async function prepareAttachmentRequest(', '\nfunction rejectChatEntry('), ctx);
   await ctx.approvePlanFromCard(null, { sessionId: 's', planId: 'p' });
   assert.deepEqual(trace, ['sync', 'invoke', 'settle']);
   assert.equal(ctx.pendingChatRequests.size, 1); assert.equal(ctx.chatRun, null);

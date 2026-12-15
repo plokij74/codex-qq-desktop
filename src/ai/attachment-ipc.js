@@ -7,9 +7,11 @@ const SEND = [...ENVELOPE, 'requestKind', 'draftRevision', 'attachmentIds', 'att
   'expectedRegistryRevision', 'projectBindingId', 'agentMode', 'mode', 'project', 'projectPath', 'planId', 'planRevision'];
 const FIELDS = Object.freeze({
   registerSession: ['sessionId', 'clientRequestId'], restoreSession: ['sessionId', 'namespaceRef', 'clientRequestId'],
-  chooseExternal: ENVELOPE, proposeDrop: [...ENVELOPE, 'paths'], captureProjectRefs: [...SEND, 'refs'], list: ENVELOPE,
-  prepareSend: SEND, previewPage: [...ENVELOPE, 'previewId', 'attachmentId', 'offset', 'limit'],
+  chooseExternal: [...ENVELOPE, 'kind'], proposeDrop: [...ENVELOPE, 'paths', 'kind'], captureProjectRefs: [...SEND, 'refs'], list: ENVELOPE,
+  prepareSend: SEND, previewImage: [...ENVELOPE, 'previewId', 'attachmentId'], previewPage: [...ENVELOPE, 'previewId', 'attachmentId', 'offset', 'limit'],
   remove: [...ENVELOPE, 'attachmentId', 'draftRevision'], deleteCopy: [...ENVELOPE, 'attachmentId'],
+  inspectArchive: [...ENVELOPE, 'attachmentId'], extractArchive: [...ENVELOPE, 'attachmentId', 'entryIds'],
+  runOcr: [...ENVELOPE, 'attachmentId', 'language'],
   cancel: [...ENVELOPE, 'previewId', 'targetClientRequestId'], cacheStatus: ENVELOPE, clearCache: ENVELOPE,
 });
 
@@ -43,14 +45,15 @@ function validateSend(payload) {
   if (payload.project !== undefined && payload.project !== null) assertFields(payload.project, ['id', 'name', 'path']);
   if (payload.attachmentSelections !== undefined) {
     if (!Array.isArray(payload.attachmentSelections) || payload.attachmentSelections.length > LIMITS.MAX_SELECTION_FILES) throw attachmentError('ATTACHMENT_SELECTION_LIMIT');
-    for (const selection of payload.attachmentSelections) assertFields(selection, ['attachmentId', 'prefixCodePoints']);
+    for (const selection of payload.attachmentSelections) assertFields(selection, ['attachmentId', 'prefixCodePoints', 'kind']);
   }
 }
 const TOP = ['ok', 'success', 'required', 'cancelled', 'deferred', 'deleted', 'dirty', 'status', 'storageMode', 'sessionId', 'namespaceRef',
   'attachmentSessionBindingId', 'previewId', 'expiresAt', 'deduplicated', 'records', 'recordCount', 'diskRecords', 'diskBytes', 'cacheBytes',
-  'retainedBytes', 'workBytes', 'activeWork', 'memoryBytes', 'readyRecords', 'removed', 'offset', 'totalCodePoints', 'nextOffset', 'truncated', 'empty', 'done', 'attachmentId'];
+  'retainedBytes', 'workBytes', 'activeWork', 'memoryBytes', 'readyRecords', 'removed', 'offset', 'totalCodePoints', 'nextOffset', 'truncated', 'empty', 'done', 'attachmentId',
+  'entryCount', 'totalUncompressedBytes', 'e7Count'];
 const TARGET = ['providerId', 'providerName', 'origin', 'model', 'modelProfileId', 'assistantId', 'assistantName', 'protocol'];
-const BUDGET = ['estimatedInputTokens', 'contextLimit', 'maxOutputTokens', 'requestBytes', 'rawBytes', 'selectedBytes', 'selectedChars', 'truncatedCount', 'count'];
+const BUDGET = ['textApprox', 'estimatedInputTokens', 'contextLimit', 'maxOutputTokens', 'requestBytes', 'rawBytes', 'selectedBytes', 'selectedChars', 'truncatedCount', 'count', 'imageCount', 'imageEncodedBytes', 'imageContextReserve', 'e7Count'];
 function scalars(source, fields) {
   const result = {};
   for (const key of fields) {
@@ -61,8 +64,14 @@ function scalars(source, fields) {
 }
 function publicResult(name, value) {
   if (!value || typeof value !== 'object') return {};
-  if (Object.getOwnPropertyDescriptor(value, 'refVersion')?.value === 1) return normalizePublicAttachment(value);
+  if ([1, 2, 3].includes(Object.getOwnPropertyDescriptor(value, 'refVersion')?.value)) return normalizePublicAttachment(value);
   const result = scalars(value, TOP);
+  if (name === 'inspectArchive' && Array.isArray(value.entries)) {
+    result.entries = value.entries.map(item => scalars(item, ['entryId', 'index', 'path', 'compressedSize', 'uncompressedSize', 'selectable', 'blockedReason', 'scriptWarning']));
+  }
+  if (value.ref && [1, 2, 3].includes(Object.getOwnPropertyDescriptor(value.ref, 'refVersion')?.value)) {
+    result.ref = normalizePublicAttachment(value.ref);
+  }
   for (const key of ['refs', 'attachments']) {
     const refs = Object.getOwnPropertyDescriptor(value, key)?.value;
     if (Array.isArray(refs)) {
@@ -70,8 +79,14 @@ function publicResult(name, value) {
       result[key] = refs.map(normalizePublicAttachment);
     }
   }
-  if (value.target) result.target = scalars(value.target, TARGET);
+  if (value.target) { result.target = scalars(value.target, TARGET); if (value.target.vision) result.target.vision = scalars(value.target.vision, ['state', 'source']); }
   if (value.budget) result.budget = scalars(value.budget, BUDGET);
+  if (name === 'previewImage') {
+    const { bytes, mimeType, width, height } = value;
+    require('./image-contract').validateNormalizedPng(bytes, { width, height });
+    if (mimeType !== 'image/png') throw attachmentError();
+    result.mimeType = mimeType; result.width = width; result.height = height; result.bytes = bytes;
+  }
   if (name === 'previewPage') {
     const text = Object.getOwnPropertyDescriptor(value, 'text')?.value;
     if (typeof text !== 'string' || countCodePoints(text) > LIMITS.PREVIEW_PAGE_CODEPOINTS) throw attachmentError('ATTACHMENT_TEXT_LIMIT');

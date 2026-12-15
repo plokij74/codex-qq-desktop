@@ -25,7 +25,7 @@ function preview(attachment, extra = {}) { return { ok: true, required: true, pr
   target: { providerId: 'provider_fixture', providerName: 'Offline provider', origin: 'https://offline.invalid', model: 'offline-model', modelProfileId: 'model_fixture', assistantId: 'assistant_general', assistantName: 'Fixture assistant', protocol: 'openai-responses' },
   attachments: [{ ...attachment, budget: { ...attachment.budget, selectedChars: 24, selectedBytes: 30, truncated: false } }], budget: { estimatedInputTokens: 17, contextLimit: 32000, maxOutputTokens: 2000 }, ...extra }; }
 function harness(t, { state = fixtureState(), stored = JSON.stringify(state), ports = {} } = {}) {
-  const calls = [], notices = [], writes = [], bodyHtmlWrites = [], nodes = new Map(), storage = new Map([[chat.STORAGE_KEY, stored]]), timers = new Set(), boundEditors = [];
+  const calls = [], notices = [], writes = [], bodyHtmlWrites = [], imageUrls = [], revokedUrls = [], nodes = new Map(), storage = new Map([[chat.STORAGE_KEY, stored]]), timers = new Set(), boundEditors = [];
   const node = id => { if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id); };
   function element(id = '') {
     const classes = new Set(['hidden']), listeners = new Map(), queries = new Map(); let html = '', text = '';
@@ -33,7 +33,9 @@ function harness(t, { state = fixtureState(), stored = JSON.stringify(state), po
       get innerHTML() { return html; }, set innerHTML(value) { html = value; this.children = []; if (id === 'attachment-preview-text') bodyHtmlWrites.push(value); },
       get textContent() { return text; }, set textContent(value) { text = String(value); },
       classList: { add: (...names) => names.forEach(name => classes.add(name)), remove: (...names) => names.forEach(name => classes.delete(name)), contains: name => classes.has(name), toggle(name, force) { const value = force === undefined ? !classes.has(name) : force; if (value) classes.add(name); else classes.delete(name); return value; } },
-      setAttribute(name, value) { this[name] = String(value); }, getAttribute(name) { return this[name] ?? null; },
+      setAttribute(name, value) { this[name] = String(value); }, getAttribute(name) { return this[name] ?? null; }, removeAttribute(name) { delete this[name]; },
+      style: {}, naturalWidth: 1, naturalHeight: 1,
+      insertBefore(child) { return this.appendChild(child); },
       addEventListener(type, callback) { if (id === 'chat-input' && !boundEditors.length) boundEditors.push(el.value); if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(callback); },
       removeEventListener(type, callback) { listeners.set(type, (listeners.get(type) || []).filter(fn => fn !== callback)); },
       async dispatchEvent(event) { const full = { preventDefault() {}, stopPropagation() {}, ...event, target: event.target || el }; for (const fn of listeners.get(event.type) || []) await fn(full); if (typeof el[`on${event.type}`] === 'function') await el[`on${event.type}`](full); },
@@ -57,8 +59,13 @@ function harness(t, { state = fixtureState(), stored = JSON.stringify(state), po
   const managerState = { revision: 3, registry: { revision: 3, models: [{ id: 'model_fixture', providerId: 'provider_fixture', model: 'offline-model' }], assistants: [{ id: 'assistant_general', modelProfileId: 'model_fixture' }] } };
   let modelSubscriber;
   const manager = { getState: () => managerState, subscribe: callback => { modelSubscriber = callback; }, load: async () => ({}), loadAssistants: async () => ({}) };
-  const attachments = Object.fromEntries(['registerSession', 'restoreSession', 'chooseExternal', 'proposeDrop', 'captureProjectRefs', 'list', 'prepareSend', 'previewPage', 'remove', 'deleteCopy', 'cancel', 'cacheStatus', 'clearCache'].map(method => [method, payload => invoke(method, payload)]));
-  const context = vm.createContext({ console, TextEncoder, structuredClone, Map, Set, Date, Promise, URL, Event: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
+  const attachments = Object.fromEntries(['registerSession', 'restoreSession', 'chooseExternal', 'proposeDrop', 'captureProjectRefs', 'list', 'prepareSend', 'previewPage', 'previewImage', 'remove', 'deleteCopy', 'cancel', 'cacheStatus', 'clearCache'].map(method => [method, payload => invoke(method, payload)]));
+  node('attachment-preview-text').parentNode = element();
+  const fixtureUrl = class extends URL {
+    static createObjectURL(blob) { const value = `blob:offline-${imageUrls.length}`; imageUrls.push({ value, blob }); return value; }
+    static revokeObjectURL(value) { revokedUrls.push(value); }
+  };
+  const context = vm.createContext({ console, TextEncoder, structuredClone, Map, Set, Date, Promise, URL: fixtureUrl, Blob, Event: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
     document, localStorage: { getItem: key => storage.get(key) ?? null, setItem(key, value) { writes.push(value); storage.set(key, value); } },
     setTimeout(callback, ms, ...args) { const handle = setTimeout(() => { timers.delete(handle); callback(...args); }, ms); timers.add(handle); return handle; }, clearTimeout(handle) { timers.delete(handle); clearTimeout(handle); }, setInterval: () => 1, clearInterval() {},
     FileReader: class { constructor() { assert.fail('E5 must never instantiate FileReader'); } },
@@ -90,11 +97,12 @@ function harness(t, { state = fixtureState(), stored = JSON.stringify(state), po
   t.after(() => { for (const handle of timers) clearTimeout(handle); timers.clear(); });
   const callsOf = method => calls.filter(call => call.method === method);
   const active = () => context.sessions.find(item => item.id === context.activeSessionId);
-  return { context, node, calls, callsOf, notices, writes, storage, boundEditors, bodyHtmlWrites, active, managerState, modelChanged() { modelSubscriber?.(); } };
+  return { context, node, calls, callsOf, notices, writes, storage, boundEditors, bodyHtmlWrites, imageUrls, revokedUrls, active, managerState, modelChanged() { modelSubscriber?.(); } };
 }
 async function until(predicate, label) { for (let n = 0; n < 100; n++) { if (predicate()) return; await new Promise(done => setTimeout(done, 2)); } assert.fail(label); }
 async function openSendPreview(h) { const pending = h.context.sendMessage(); await until(() => h.callsOf('previewPage').length > 0 && !h.node('attachment-send-preview').classList.contains('hidden'), 'real send must open controlled preview'); await until(() => h.node('attachment-preview-text').textContent.length > 0, 'preview page not painted'); return { pending }; }
 async function choose(h, attachment = ref()) { h.context.window.codex.attachments.chooseExternal = async payload => { h.calls.push({ method: 'chooseExternal', payload: plain(payload) }); return { ok: true, refs: [attachment], storageMode: attachment.storageMode }; }; await h.node('btn-attach').click(); }
+module.exports = { harness, until, choose, ref, preview, fixtureState, plain };
 
 test('real production boot restores metadata only and requires explicit main namespace confirmation before cold refs can send', async t => {
   const state = fixtureState(); state.sessions[0].namespaceRef = 'ans_11111111111111111111111111111111'; state.draftsBySession.first.attachmentRefs = [ref()];
@@ -189,11 +197,15 @@ test('Plan confirmation sends preview-bound snapshot, and authoritative run-star
   for (const key of ['messages', 'planId', 'clientRequestId', 'draftRevision', 'attachmentIds']) assert.deepEqual(sent[key], prepared[key]);
   assert.equal(sent.attachmentPreviewId, 'preview_fixture'); assert.equal(h.node('chat-input').value, 'raw user draft');
 });
-test('image button/paste/drop explicitly reject E6 without FileReader, base64 or importer calls', async t => {
+test('image button/drop use native attachment ports while clipboard bitmap remains unsupported without losing text', async t => {
   const h = harness(t); h.context.boot(); await h.node('btn-image').click();
-  await h.node('chat-input').dispatchEvent({ type: 'paste', clipboardData: { items: [{ type: 'image/png', getAsFile: () => ({ name: 'fixture.png', type: 'image/png', size: 4 }) }] } });
-  await h.context.handleFiles([{ name: 'fixture.png', type: 'image/png', size: 4 }], true);
-  assert.equal(h.callsOf('proposeDrop').length, 0); assert.equal(h.context.pendingAttaches.length, 0); assert.ok(h.notices.some(text => /E6.*未支持|未支持.*E6/.test(text)));
+  assert.equal(h.callsOf('chooseExternal')[0].payload.kind, 'image');
+  let prevented = false;
+  await h.node('chat-input').dispatchEvent({ type: 'paste', preventDefault() { prevented = true; }, clipboardData: { getData: () => 'ordinary text', items: [{ type: 'image/png', getAsFile: () => assert.fail('must not read clipboard bitmap') }] } });
+  assert.equal(prevented, false, 'native ordinary text paste is preserved');
+  await h.context.handleFiles([{ name: 'fixture.png', type: 'image/png', size: 4 }], false);
+  assert.equal(h.callsOf('proposeDrop').length, 1); assert.equal(h.callsOf('proposeDrop')[0].payload.kind, 'mixed');
+  assert.equal(h.context.pendingAttaches.length, 0); assert.ok(h.notices.some(text => /剪贴板位图未支持/.test(text)));
   assert.equal(h.writes.some(value => /data:image|base64/.test(value)), false);
 });
 test('actual at-complete uses host project binding and current session/model public references', async t => {

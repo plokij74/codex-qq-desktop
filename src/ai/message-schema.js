@@ -168,7 +168,7 @@ function attachmentProjectionError(code) {
 function normalizeAttachmentRef(att = {}) {
   const mime = ownValue(att, 'mimeType') || ownValue(att, 'mime') || ownValue(att, 'type');
   const mimeType = typeof mime === 'string' && mime !== PART_TYPES.ATTACHMENT_REF ? mime : 'application/octet-stream';
-  const oldPayload = ownValue(att, 'refVersion') !== 1 &&
+  const oldPayload = ![1, 2, 3].includes(ownValue(att, 'refVersion')) &&
     (typeof ownValue(att, 'dataUrl') === 'string' || typeof ownValue(att, 'base64') === 'string' || mimeType.startsWith('image/'));
   return normalizePublicAttachment({
     refVersion: ownValue(att, 'refVersion'),
@@ -177,12 +177,30 @@ function normalizeAttachmentRef(att = {}) {
     source: ownValue(att, 'source'),
     status: oldPayload ? ATTACHMENT_STATUS.UNSUPPORTED : ownValue(att, 'status'),
     storageMode: ownValue(att, 'storageMode'), budget: ownValue(att, 'budget'),
+    mediaKind: ownValue(att, 'mediaKind'), image: ownValue(att, 'image'),
+    format: ownValue(att, 'format'), provenance: ownValue(att, 'provenance'),
   });
 }
 
 /** A ref is metadata, never proof that the current model has received bytes. */
 function attachmentMetadataText(raw) {
   const ref = normalizeAttachmentRef(raw);
+  if (ref.refVersion === 2 && ref.mediaKind === 'image') return `[图片: ${ref.name} (${ref.image.width} × ${ref.image.height}, ${ref.mimeType}, ${ref.image.normalizedByteLength} 字节)] ` +
+    `（图片引用，未在本次发送；状态: ${ref.status}；存储: ${ref.storageMode}；未读取原件）`;
+  if (ref.refVersion === 3) {
+    const prov = ref.provenance || {};
+    const detail = [
+      ref.format,
+      prov.containerName && prov.entryPath ? `${prov.containerName} -> ${prov.entryPath}` : '',
+      prov.pageRange ? `页码 ${prov.pageRange}` : (prov.pageCount ? `${prov.pageCount} 页` : ''),
+      prov.sheetNames?.length ? `工作表 ${prov.sheetNames.join(',')}` : '',
+      prov.slideCount ? `${prov.slideCount} 幻灯片` : '',
+      prov.ocrConfidence ? `OCR 置信度: ${prov.ocrConfidence}` : '',
+      prov.durationMs !== undefined ? `时长 ${Math.floor(prov.durationMs / 1000)}s` : '',
+    ].filter(Boolean).join('; ');
+    return `[派生附件: ${ref.name}${detail ? ` (${detail})` : ''}] ` +
+      `（仅来源元信息；类型: ${ref.mediaKind}；状态: ${ref.status}；存储: ${ref.storageMode}；未附带原始字节）`;
+  }
   return `[附件: ${ref.name} (${ref.mimeType}, ${ref.size} 字节)] ` +
     `（仅元信息；状态: ${ref.status}；存储: ${ref.storageMode}；` +
     `截断: ${ref.budget.truncated ? '是' : '否'}；未提供正文、未读取原件）`;
@@ -240,7 +258,7 @@ function sanitizeManagedLegacyMessage(raw) {
       const image = !fence && /^\s{0,3}!\[([^\]\r\n]*)\]\((data:image\/[^\s)]*;base64,[^\s)]*)\)\s*$/.exec(line);
       const standalone = (i === 0 || !lines[i - 1].trim()) && (i === lines.length - 1 || !lines[i + 1].trim());
       if (!image || !standalone) { output.push(line); continue; }
-      const matches = carriers.filter(c => ownValue(c, 'refVersion') !== 1 &&
+      const matches = carriers.filter(c => ![1, 2, 3].includes(ownValue(c, 'refVersion')) &&
         (ownValue(c, 'dataUrl') === image[2] || sanitizeName(ownValue(c, 'name')) === sanitizeName(image[1]) &&
           String(ownValue(c, 'mimeType') || ownValue(c, 'mime') || ownValue(c, 'type') || '').startsWith('image/')));
       if (!matches.length) throw attachmentProjectionError('ATTACHMENT_LEGACY_REQUIRES_MIGRATION');

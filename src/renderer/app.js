@@ -23,11 +23,6 @@ const PLUGINS = [
   { id: 'p3', name: 'KV Insight', desc: '读写成本分析', enabled: false },
   { id: 'p4', name: 'Migrate Guard', desc: '迁移安全检查', enabled: true },
 ];
-const SITES = [
-  { id: 's1', name: 'haiker-prod', url: 'https://haiker.example.com', status: 'healthy' },
-  { id: 's2', name: 'haiker-staging', url: 'https://staging.haiker.example.com', status: 'degraded' },
-  { id: 's3', name: 'docs', url: 'https://docs.example.com', status: 'healthy' },
-];
 const SCHEDULED = [
   { id: 't1', title: '每晚 02:00 备份 D1', when: '每天 02:00', status: 'active' },
   { id: 't2', title: '周一汇总 KV 成本报告', when: '每周一 09:00', status: 'active' },
@@ -50,6 +45,9 @@ const worktreeBindings = new Map();
 const worktreeBindingRequests = new Map();
 let ciWatchUi = null;
 let prReviewUi = null;
+let e9PtyUi = null;
+let e10TasksUi = null;
+let e11UsageBudgetUi = null;
 let prAuditUi = null;
 let prAuditRecheckUi = null;
 let prAuditTrackingUi = null;
@@ -1818,10 +1816,10 @@ function renderAttachmentsHtml(parts, sessionId = activeSessionId) {
     const size = ref.size ? ` (${Math.round(ref.size / 1024)} KB)` : '';
     const attrs = `data-session-id="${escapeHtml(sessionId)}" data-attachment-id="${escapeHtml(ref.attachmentId || '')}"`;
     const actions = window.E5Attachments ? `<button type="button" class="attachment-history-action" ${attrs} data-action="reuse"${ref.status !== 'ready' || !context?.bindingId ? ' disabled' : ''}>加入草稿（新预览）</button>`
-      + `<button type="button" class="attachment-history-action" ${attrs} data-action="reselect">重新选择文本</button>`
+      + `<button type="button" class="attachment-history-action" ${attrs} data-action="reselect">重新选择${ref.mediaKind === 'image' ? '图片' : '文本'}</button>`
       + (session?.namespaceRef && !context?.bindingId ? `<button type="button" class="attachment-history-action" ${attrs} data-action="restore">原生确认恢复</button>` : '')
-      + `<button type="button" class="attachment-history-action" ${attrs} data-action="deleteCopy"${!context?.bindingId || ref.refVersion !== 1 ? ' disabled' : ''}>仅删应用副本</button>` : '';
-    return `<span class="attachment-history-item"><span class="msg-attachment-badge">📎 ${escapeHtml(ref.name || '附件')}${size} · ${escapeHtml(status)}</span>${actions}</span>`;
+      + `<button type="button" class="attachment-history-action" ${attrs} data-action="deleteCopy"${!context?.bindingId || ![1, 2].includes(ref.refVersion) ? ' disabled' : ''}>仅删应用副本</button>` : '';
+    return `<span class="attachment-history-item"><span class="msg-attachment-badge">${ref.mediaKind === 'image' ? '🖼' : '📎'} ${escapeHtml(ref.name || '附件')}${size} · ${escapeHtml(status)}${ref.mediaKind === 'image' ? ' · 图片引用，未在本次发送' : ''}</span>${actions}</span>`;
   }).join(' ');
   return `<div class="msg-attachments">${items}</div>`;
 }
@@ -2830,6 +2828,8 @@ async function renderEngineeringCenter() {
   prAuditTrackingUi?.mount(document.getElementById('engineering-pr-tracking'), { projectId: sessionProject()?.id });
   body.insertAdjacentHTML('afterbegin', '<section class="engineering-section"><div class="work-card-title">CI 跟踪</div><div id="engineering-ci-watches"></div></section>');
   ciWatchUi?.mountCenter(document.getElementById('engineering-ci-watches'), sessionProject()?.id);
+  body.insertAdjacentHTML('afterbegin', '<section class="engineering-section"><div class="work-card-title">后台任务与恢复中心</div><div id="engineering-bg-tasks"></div></section>');
+  e10TasksUi?.mount(document.getElementById('engineering-bg-tasks'), { projectPath: sessionProject()?.path || '' });
   document.getElementById('engineering-index-rebuild')?.addEventListener('click', async () => { const result = await window.codex.engineeringIndexRebuild({ projectBindingId: token }); if (!result?.ok) toast(result?.error || '索引重建失败'); await refresh(); });
   document.getElementById('engineering-index-clear')?.addEventListener('click', async () => { const result = await window.codex.engineeringIndexClear({ projectBindingId: token }); if (!result?.ok) toast(result?.error || '索引清除失败'); await refresh(); });
   document.getElementById('engineering-search-run')?.addEventListener('click', async () => {
@@ -3767,6 +3767,7 @@ function updateHeader() {
   if (proj) sub += proj.path ? (' · 📁 ' + proj.path) : ' · 未绑定目录';
   document.getElementById('session-sub').textContent = sub;
   document.title = 'Codex 2007 - ' + title;
+  e9PtyUi?.refreshForSession?.();
 
   const registry = modelManager?.getState?.().registry || {};
   const assistantSelect = document.getElementById('chat-assistant-select');
@@ -4517,15 +4518,158 @@ function showWorkView(view) {
     }));
   }
   if (view === 'sites') {
-    body.innerHTML = '<div class="notice-bar" style="margin-bottom:12px;padding:8px 12px;background:var(--bg-subtle, #f3f4f6);border-radius:6px;font-size:12px;color:var(--text-muted, #6b7280);">ℹ️ 示例监控站点（未接入持续健康监测，真实监控待 E8/E18 实现）。</div><div class="card-list">' + SITES.map((s) => '<div class="work-card"><div class="work-card-title">🌐 ' + escapeHtml(s.name) + '</div><div class="work-card-meta"><span class="badge neutral">示例配置</span> · ' + escapeHtml(s.url) + '</div><div class="work-card-actions"><button type="button" class="ghost-btn" data-site-open="' + s.id + '">复制 URL</button><button type="button" class="ghost-btn" data-site-chat="' + s.id + '">问 Codex</button></div></div>').join('') + '</div>';
-    body.querySelectorAll('[data-site-open]').forEach((btn) => btn.addEventListener('click', async () => { const s = SITES.find((x) => x.id === btn.dataset.siteOpen); try { await navigator.clipboard.writeText(s.url); toast('已复制 URL'); } catch { toast(s.url, 4000); } }));
-    body.querySelectorAll('[data-site-chat]').forEach((btn) => { const s = SITES.find((x) => x.id === btn.dataset.siteChat); btn.addEventListener('click', () => ensureTaskAndAsk('站点 ' + s.name, '站点 ' + s.name + '（' + s.url + '）巡检与配置分析。')); });
+    renderSitesView(body);
   }
   if (view === 'prs') {
     renderPullRequestView();
     loadPullRequests({ keepDetail: Boolean(pullRequestView.selectedNumber) });
   }
   renderLeftDynamic();
+}
+
+let sitesCache = [];
+let siteFormState = { open: false, editId: '', name: '', url: '', tags: '', notes: '' };
+
+async function renderSitesView(body) {
+  if (!body) return;
+  const res = await window.codex?.listSites?.().catch((e) => ({ ok: false, error: e?.message || String(e) }));
+  sitesCache = Array.isArray(res?.sites) ? res.sites : [];
+
+  const formHtml = siteFormState.open
+    ? '<div class="work-card" id="site-editor-card" style="margin-bottom:12px;">'
+      + '<div class="work-card-title">' + (siteFormState.editId ? '编辑站点' : '新增站点') + '</div>'
+      + '<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">'
+      + '<input id="site-form-name" type="text" placeholder="站点名称（如：官方文档）" value="' + escapeHtml(siteFormState.name) + '" />'
+      + '<input id="site-form-url" type="url" placeholder="公网 URL（如：https://docs.example.com）" value="' + escapeHtml(siteFormState.url) + '" />'
+      + '<input id="site-form-tags" type="text" placeholder="标签（逗号分隔，可选）" value="' + escapeHtml(siteFormState.tags) + '" />'
+      + '<textarea id="site-form-notes" rows="2" placeholder="备注（可选）">' + escapeHtml(siteFormState.notes) + '</textarea>'
+      + '<div class="work-card-actions">'
+      + '<button type="button" class="btn-primary" id="btn-site-form-save">保存</button>'
+      + '<button type="button" class="ghost-btn" id="btn-site-form-cancel">取消</button>'
+      + '</div></div></div>'
+    : '';
+
+  const listHtml = sitesCache.length === 0
+    ? '<div class="empty-state" style="padding:24px;text-align:center;color:var(--text-muted,#6b7280);">暂无站点配置。点击「+ 新增站点」或「导入 JSON」添加公网站点。</div>'
+    : '<div class="card-list">' + sitesCache.map((s) => {
+      const lc = s.lastCheck;
+      let badgeHtml = '<span class="badge neutral">未检查</span>';
+      if (lc && lc.reachable) {
+        badgeHtml = '<span class="badge active">可达 HTTP ' + escapeHtml(String(lc.statusCode ?? '')) + (lc.latencyMs != null ? ' · ' + lc.latencyMs + 'ms' : '') + '</span>';
+      } else if (lc && !lc.reachable) {
+        badgeHtml = '<span class="badge paused">不可达' + (lc.error ? ' · ' + escapeHtml(lc.error) : '') + '</span>';
+      }
+      const tagsHtml = Array.isArray(s.tags) && s.tags.length
+        ? ' · ' + s.tags.map((t) => '<span class="badge neutral">' + escapeHtml(t) + '</span>').join(' ')
+        : '';
+      const notesHtml = s.notes ? '<div class="work-card-meta" style="margin-top:4px;">' + escapeHtml(s.notes) + '</div>' : '';
+      return '<div class="work-card" data-site-id="' + escapeHtml(s.id) + '">'
+        + '<div class="work-card-title">🌐 ' + escapeHtml(s.name) + '</div>'
+        + '<div class="work-card-meta">' + badgeHtml + ' · ' + escapeHtml(s.url) + tagsHtml + '</div>'
+        + notesHtml
+        + '<div class="work-card-actions">'
+        + '<button type="button" class="ghost-btn" data-site-check="' + escapeHtml(s.id) + '">手动检查</button>'
+        + '<button type="button" class="ghost-btn" data-site-edit="' + escapeHtml(s.id) + '">编辑</button>'
+        + '<button type="button" class="ghost-btn" data-site-del="' + escapeHtml(s.id) + '">删除</button>'
+        + '<button type="button" class="ghost-btn" data-site-open="' + escapeHtml(s.id) + '">复制 URL</button>'
+        + '<button type="button" class="ghost-btn" data-site-chat="' + escapeHtml(s.id) + '">问 Codex</button>'
+        + '</div></div>';
+    }).join('') + '</div>';
+
+  body.innerHTML = '<div class="notice-bar" style="margin-bottom:12px;padding:8px 12px;background:var(--bg-subtle, #f3f4f6);border-radius:6px;font-size:12px;color:var(--text-muted, #6b7280);">ℹ️ 站点列表已持久化在本地 sites.json，仅执行手动连通性检查（持续健康监测待 E18 实现）。</div>'
+    + '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">'
+    + '<button type="button" class="btn-primary" id="btn-site-add">+ 新增站点</button>'
+    + '<button type="button" class="ghost-btn" id="btn-site-import">导入 JSON</button>'
+    + '<button type="button" class="ghost-btn" id="btn-site-export">导出 JSON</button>'
+    + '<input type="file" id="site-import-file" accept=".json,application/json" style="display:none;" />'
+    + '</div>'
+    + formHtml
+    + listHtml;
+
+  body.querySelector('#btn-site-add')?.addEventListener('click', () => {
+    siteFormState = { open: true, editId: '', name: '', url: '', tags: '', notes: '' };
+    renderSitesView(body);
+  });
+  body.querySelector('#btn-site-form-cancel')?.addEventListener('click', () => {
+    siteFormState.open = false;
+    renderSitesView(body);
+  });
+  body.querySelector('#btn-site-form-save')?.addEventListener('click', async () => {
+    const payload = {
+      name: (body.querySelector('#site-form-name')?.value || '').trim(),
+      url: (body.querySelector('#site-form-url')?.value || '').trim(),
+      tags: (body.querySelector('#site-form-tags')?.value || '').split(/[,，]+/).map((x) => x.trim()).filter(Boolean),
+      notes: (body.querySelector('#site-form-notes')?.value || '').trim(),
+    };
+    const r = siteFormState.editId
+      ? await window.codex.updateSite({ id: siteFormState.editId, patch: payload })
+      : await window.codex.createSite(payload);
+    if (!r?.ok) {
+      toast(r?.error || '保存失败');
+      return;
+    }
+    siteFormState.open = false;
+    toast(siteFormState.editId ? '站点已更新' : '站点已添加');
+    renderSitesView(body);
+  });
+  body.querySelector('#btn-site-export')?.addEventListener('click', async () => {
+    const r = await window.codex.exportSites();
+    if (!r?.ok) { toast(r?.error || '导出失败'); return; }
+    const blob = new Blob([JSON.stringify({ version: r.version, exportedAt: r.exportedAt, sites: r.sites }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'sites-export.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('已导出 ' + (r.sites?.length || 0) + ' 个站点');
+  });
+  const importInput = body.querySelector('#site-import-file');
+  body.querySelector('#btn-site-import')?.addEventListener('click', () => importInput?.click());
+  importInput?.addEventListener('change', async () => {
+    const file = importInput.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const r = await window.codex.importSites({ data: parsed, mode: 'merge' });
+      if (!r?.ok) { toast(r?.error || '导入失败'); return; }
+      toast('导入完成：新增 ' + r.added + '，更新 ' + r.updated + (r.skipped?.length ? '，跳过 ' + r.skipped.length : ''));
+      renderSitesView(body);
+    } catch {
+      toast('JSON 解析失败');
+    }
+  });
+  body.querySelectorAll('[data-site-check]').forEach((btn) => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    const r = await window.codex.checkSite({ id: btn.dataset.siteCheck });
+    if (!r?.ok) toast(r?.error || '检查失败');
+    else toast(r.site?.lastCheck?.reachable ? '检查完成：可达' : ('检查完成：不可达（' + (r.site?.lastCheck?.error || '未知') + '）'));
+    renderSitesView(body);
+  }));
+  body.querySelectorAll('[data-site-edit]').forEach((btn) => btn.addEventListener('click', () => {
+    const s = sitesCache.find((x) => x.id === btn.dataset.siteEdit);
+    if (!s) return;
+    siteFormState = { open: true, editId: s.id, name: s.name, url: s.url, tags: (s.tags || []).join(', '), notes: s.notes || '' };
+    renderSitesView(body);
+  }));
+  body.querySelectorAll('[data-site-del]').forEach((btn) => btn.addEventListener('click', async () => {
+    const s = sitesCache.find((x) => x.id === btn.dataset.siteDel);
+    if (!s || !(await appConfirm('确定删除站点「' + s.name + '」？'))) return;
+    const r = await window.codex.deleteSite({ id: s.id });
+    if (!r?.ok) { toast(r?.error || '删除失败'); return; }
+    toast('已删除站点');
+    renderSitesView(body);
+  }));
+  body.querySelectorAll('[data-site-open]').forEach((btn) => btn.addEventListener('click', async () => {
+    const s = sitesCache.find((x) => x.id === btn.dataset.siteOpen);
+    if (!s) return;
+    try { await navigator.clipboard.writeText(s.url); toast('已复制 URL'); } catch { toast(s.url, 4000); }
+  }));
+  body.querySelectorAll('[data-site-chat]').forEach((btn) => btn.addEventListener('click', () => {
+    const s = sitesCache.find((x) => x.id === btn.dataset.siteChat);
+    if (!s) return;
+    ensureTaskAndAsk('站点 ' + s.name, '站点 ' + s.name + '（' + s.url + '）巡检与配置分析。');
+  }));
 }
 function renderEmojiPanel() {
   const panel = document.getElementById('emoji-panel');
@@ -4841,15 +4985,15 @@ async function restoreAttachmentSession(session = activeSession()) {
   try { await context.registration; } catch (error) { toast(error.message); }
   finally { context.registration = null; if (session.id === activeSessionId) { renderAttachmentControls(); renderMessages(); } }
 }
-async function importTextAttachments(session, files = null) {
+async function importTextAttachments(session, files = null, kind = 'text') {
   if (!session || session.identityType === 'demo-contact' || storageWriteBlocked) return toast('当前会话或受保护草稿不能添加附件');
   let context, requestId;
   try {
     context = await ensureAttachmentSession(session); requestId = uid('attachment-import');
     const generation = context.generation;
     context.requests.set(requestId, { kind: 'import' }); renderAttachmentControls();
-    const result = files ? await attachmentApi().proposeDrop({ ...attachmentEnvelope(context, requestId), files })
-      : await attachmentApi().chooseExternal(attachmentEnvelope(context, requestId));
+    const result = files ? await attachmentApi().proposeDrop({ ...attachmentEnvelope(context, requestId), files, kind })
+      : await attachmentApi().chooseExternal({ ...attachmentEnvelope(context, requestId), kind });
     if (!result?.ok) throw attachmentError(result);
     const imported = window.E5Attachments.publicRefs(result.refs);
     if (context.closed || generation !== context.generation || !sessions.includes(session)) {
@@ -4861,16 +5005,13 @@ async function importTextAttachments(session, files = null) {
     for (const ref of imported) context.refStates.set(ref.attachmentId, ref);
     const ids = new Set(imported.map(ref => ref.attachmentId));
     writeOwningAttachmentRefs(session, [...owningAttachmentRefs(session).filter(ref => !ids.has(ref.attachmentId)), ...imported]);
-    toast(session.id === activeSessionId ? `已添加 ${imported.length} 个受控文本附件；发送前仍需预览确认` : '附件已加入原会话草稿，未切换当前窗口');
+    toast(session.id === activeSessionId ? `已添加 ${imported.length} 个受控附件；发送前仍需预览确认` : '附件已加入原会话草稿，未切换当前窗口');
   } catch (error) { toast(error.message); }
   finally { if (context && requestId) context.requests.delete(requestId); if (session?.id === activeSessionId) renderAttachmentControls(); }
 }
 async function handleFiles(fileList, asImage) {
   const files = Array.from(fileList || []);
-  if (asImage || files.some(file => String(file.type || '').startsWith('image/'))) {
-    toast('E6 图片附件尚未支持：不会读取、上传或持久化图片/base64'); return;
-  }
-  if (files.length) await importTextAttachments(activeSession(), files);
+  if (files.length) await importTextAttachments(activeSession(), files, asImage ? 'image' : 'mixed');
 }
 async function cancelAttachmentImports(session = activeSession()) {
   const context = session && attachmentContext(session); if (!context) return;
@@ -4900,7 +5041,10 @@ async function removeDraftAttachment(session, attachmentId) {
 }
 async function attachmentHistoryAction(sessionId, attachmentId, action) {
   const session = sessions.find(item => item.id === sessionId); if (!session) return;
-  if (action === 'reselect') return importTextAttachments(session);
+  if (action === 'reselect') {
+    const historyRef = session.messages.flatMap(message => [...(message.parts || []), ...(message.attachmentManifest || [])]).find(ref => ref.attachmentId === attachmentId);
+    return importTextAttachments(session, null, historyRef?.mediaKind === 'image' ? 'image' : 'text');
+  }
   try {
     const context = await ensureAttachmentSession(session);
     if (action === 'deleteCopy') {
@@ -4943,13 +5087,27 @@ function renderAttachmentControls() {
   const session = activeSession(); const context = session && attachmentContext(session);
   const status = document.getElementById('attachment-storage-status');
   const imports = context ? [...context.requests.values()].filter(request => request.kind === 'import').length : 0;
-  if (status) status.textContent = imports ? '正在主进程确认/读取文本；结果只加入原会话草稿…'
+  if (status) status.textContent = imports ? '正在主进程确认/读取附件；结果只加入原会话草稿…'
     : context?.storageMode === 'memory' ? '仅内存模式：不会伪称加密；重启后需重选。'
-      : session?.namespaceRef && !context?.bindingId ? '历史引用待恢复：仅保留元数据，不会自动读取。' : 'E5 仅文本：原生选择/确认，发送前预览；图片 E6 未支持。';
+      : session?.namespaceRef && !context?.bindingId ? '历史引用待恢复：仅保留元数据，不会自动读取。' : '文本 / PNG、JPEG 图片：原生选择与确认，发送前预览；最多 4 张图片、8 个混合附件。';
   const restore = document.getElementById('btn-attachment-restore');
   if (restore) { restore.hidden = !session?.namespaceRef || !!context?.bindingId; restore.disabled = !!context?.registration || storageWriteBlocked; }
   const cancel = document.getElementById('btn-attachment-cancel-import'); if (cancel) { cancel.hidden = !imports; cancel.disabled = !imports; }
   const choose = document.getElementById('btn-attach'); if (choose) choose.disabled = !!imports || !!context?.registration || storageWriteBlocked;
+  const image = document.getElementById('btn-image');
+  if (image) {
+    image.textContent = '🖼 图片'; image.title = '主进程原生选择 PNG/JPEG；发送前检查实际归一化像素';
+    image.disabled = !!imports || !!context?.registration || storageWriteBlocked;
+    image.setAttribute('aria-disabled', String(image.disabled));
+  }
+}
+function reorderDraftAttachment(session, attachmentId, direction) {
+  if (!session || storageWriteBlocked) return;
+  const refs = owningAttachmentRefs(session), index = refs.findIndex(ref => ref.attachmentId === attachmentId);
+  const target = index + direction;
+  if (index < 0 || target < 0 || target >= refs.length) return;
+  [refs[index], refs[target]] = [refs[target], refs[index]];
+  writeOwningAttachmentRefs(session, refs);
 }
 function renderAttachPreview() {
   const box = document.getElementById('attach-preview'); if (!box) return;
@@ -4957,13 +5115,21 @@ function renderAttachPreview() {
   if (!pendingAttaches.length) { box.classList.add('hidden'); renderAttachmentControls(); return; }
   box.classList.remove('hidden');
   const session = activeSession();
-  for (const item of pendingAttaches) {
+  for (const [index, item] of pendingAttaches.entries()) {
     const chip = document.createElement('div'); chip.className = 'attach-chip';
     const label = document.createElement('span');
-    label.textContent = `📎 ${item.name || '附件'} · ${window.E5Attachments?.statusLabel(item) || '旧引用不可用'}`;
+    label.textContent = `${index + 1}. ${item.mediaKind === 'image' ? '🖼' : '📎'} ${item.name || '附件'} · ${window.E5Attachments?.statusLabel(item) || '旧引用不可用'}`;
+    chip.appendChild(label);
+    for (const [direction, caption] of [[-1, '前移'], [1, '后移']]) {
+      const move = document.createElement('button'); move.type = 'button'; move.textContent = caption;
+      move.setAttribute('aria-label', `${item.name || '附件'} ${caption}`);
+      move.disabled = storageWriteBlocked || index + direction < 0 || index + direction >= pendingAttaches.length;
+      move.addEventListener('click', () => reorderDraftAttachment(session, item.attachmentId || item.id, direction));
+      chip.appendChild(move);
+    }
     const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.title = '从草稿移除（不删除原文件）';
     remove.addEventListener('click', () => removeDraftAttachment(session, item.attachmentId || item.id));
-    chip.append(label, remove); box.appendChild(chip);
+    chip.appendChild(remove); box.appendChild(chip);
   }
   renderAttachmentControls();
 }
@@ -5005,9 +5171,70 @@ function forgetAttachmentSession(sessionId) {
   if (context.bindingId) attachmentApi()?.cancel(attachmentEnvelope(context)).catch(() => {});
   attachmentContext.sessions.delete(sessionId);
 }
+function clearAttachmentImagePreview(current) {
+  if (!current) return;
+  if (current.imageElement) {
+    current.imageElement.onload = null; current.imageElement.onerror = null;
+    current.imageElement.removeAttribute('src');
+  }
+  if (current.imageUrl) URL.revokeObjectURL(current.imageUrl);
+  current.imageUrl = ''; current.imageElement = null;
+  current.imageContainer?.remove(); current.imageContainer = null;
+}
+async function readAttachmentImagePreview(current, ref, sequence) {
+  const status = document.getElementById('attachment-preview-status');
+  const next = document.getElementById('attachment-preview-next');
+  if (status) status.textContent = '正在读取本次有效预览票据绑定的 PNG 像素…';
+  if (next) next.disabled = true;
+  try {
+    const result = await attachmentApi().previewImage({ ...attachmentEnvelope(current.entry.attachmentPreparation.context),
+      previewId: current.response.previewId, attachmentId: ref.attachmentId });
+    if (attachmentSendPreview.current !== current || sequence !== current.pageSequence) return;
+    if (result?.ok === false) throw attachmentError(result);
+    const image = window.E5Attachments.imagePreviewPayload(result, ref);
+    const { width, height } = image, byteLength = image.bytes.byteLength;
+    const container = document.createElement('div'); container.style.cssText = 'max-height:48vh;overflow:auto;border:1px solid #bdcddb;padding:8px';
+    const pixels = document.createElement('img'); pixels.alt = `${ref.name} — 本次实际发送的归一化 PNG`;
+    pixels.width = image.width; pixels.height = image.height;
+    pixels.style.cssText = 'display:block;max-width:100%;height:auto';
+    const actual = document.createElement('button'); actual.type = 'button'; actual.textContent = '按原始像素 1:1 检查（可滚动）';
+    actual.addEventListener('click', () => {
+      const full = actual.getAttribute('aria-pressed') !== 'true';
+      actual.setAttribute('aria-pressed', String(full));
+      pixels.style.cssText = full ? 'display:block;max-width:none;height:auto' : 'display:block;max-width:100%;height:auto';
+      actual.textContent = full ? '适合窗口显示' : '按原始像素 1:1 检查（可滚动）';
+    });
+    container.append(actual, pixels);
+    document.getElementById('attachment-preview-text')?.parentNode?.insertBefore(container, document.getElementById('attachment-preview-text'));
+    current.imageContainer = container; current.imageElement = pixels;
+    const fail = () => {
+      if (attachmentSendPreview.current !== current || sequence !== current.pageSequence) return;
+      current.pageLoaded = false; clearAttachmentImagePreview(current);
+      if (status) status.textContent = '图片无法显示或尺寸不匹配；不能确认发送，请取消后重试';
+      updateAttachmentPreviewConfirm();
+    };
+    pixels.onerror = fail;
+    pixels.onload = () => {
+      if (attachmentSendPreview.current !== current || sequence !== current.pageSequence) return;
+      if (pixels.naturalWidth !== width || pixels.naturalHeight !== height) return fail();
+      current.pageLoaded = true; current.viewedImages.add(ref.attachmentId);
+      if (status) status.textContent = `实际发送 PNG：${width} × ${height} 像素 · ${byteLength} 字节；请检查敏感像素`;
+      updateAttachmentPreviewConfirm();
+    };
+    // Exactly this URL is assigned to the visible image; no second hidden URL or persisted bytes.
+    current.imageUrl = URL.createObjectURL(new Blob([image.bytes], { type: 'image/png' }));
+    pixels.src = current.imageUrl;
+  } catch (error) {
+    if (attachmentSendPreview.current !== current || sequence !== current.pageSequence) return;
+    clearAttachmentImagePreview(current);
+    if (status) status.textContent = error.message;
+    updateAttachmentPreviewConfirm();
+  }
+}
 function closeAttachmentSendPreview(result) {
   const current = attachmentSendPreview.current; if (!current) return;
   attachmentSendPreview.current = null; clearTimeout(current.timer); current.pageSequence++;
+  clearAttachmentImagePreview(current);
   const modal = document.getElementById('attachment-send-preview'); modal?.classList.add('hidden');
   for (const id of ['attachment-preview-text', 'attachment-preview-status', 'attachment-preview-target', 'attachment-preview-budget', 'attachment-preview-storage']) {
     const element = document.getElementById(id); if (element) element.textContent = '';
@@ -5021,6 +5248,7 @@ function updateAttachmentPreviewConfirm() {
   const current = attachmentSendPreview.current; const confirm = document.getElementById('attachment-preview-confirm'); if (!confirm) return;
   const ack = document.getElementById('attachment-preview-truncated');
   confirm.disabled = !current || !current.pageLoaded || current.selectionDirty || !attachmentRequestCurrent(current.entry)
+    || current.refs.some(ref => ref.mediaKind === 'image' && !current.viewedImages.has(ref.attachmentId))
     || current.response.expiresAt <= Date.now() || (current.truncated && !ack?.checked);
 }
 async function readAttachmentPreviewPage(offset = 0) {
@@ -5028,7 +5256,11 @@ async function readAttachmentPreviewPage(offset = 0) {
   const selected = document.getElementById('attachment-preview-file')?.value || current.refs[0]?.attachmentId;
   if (!selected) return;
   const sequence = ++current.pageSequence; current.pageLoaded = false; current.lastOffset = offset;
-  const body = document.getElementById('attachment-preview-text'); if (body) body.textContent = '';
+  clearAttachmentImagePreview(current);
+  const ref = current.refs.find(item => item.attachmentId === selected);
+  const body = document.getElementById('attachment-preview-text'); if (body) { body.textContent = ''; body.hidden = ref?.mediaKind === 'image'; }
+  updateAttachmentPreviewConfirm();
+  if (ref?.mediaKind === 'image') return readAttachmentImagePreview(current, ref, sequence);
   const status = document.getElementById('attachment-preview-status'); if (status) status.textContent = '正在读取有界预览页…';
   const next = document.getElementById('attachment-preview-next'); if (next) next.disabled = true;
   updateAttachmentPreviewConfirm();
@@ -5059,24 +5291,38 @@ function attachmentSendPreview(entry, response) {
   return new Promise(resolve => {
     const refs = window.E5Attachments.publicRefs(response.attachments);
     const current = { entry, response, refs, resolve, pageSequence: 0, pageLoaded: false, lastOffset: 0, nextOffset: null,
-      selectionDirty: false, inputs: [], truncated: refs.some(ref => ref.budget?.truncated), previousFocus: document.activeElement };
+      selectionDirty: false, inputs: [], viewedImages: new Set(), truncated: refs.some(ref => ref.budget?.truncated), previousFocus: document.activeElement };
     attachmentSendPreview.current = current;
     const target = response.target || {};
     document.getElementById('attachment-preview-target').textContent = `目标：${target.providerName || target.providerId || '未知服务'} · ${target.model || '未知模型'} · ${target.protocol || '未知协议'} · ${target.origin || '服务 origin 未知'} · ${target.assistantName || target.assistantId || 'AI'}`;
     const budget = response.budget || {};
-    document.getElementById('attachment-preview-budget').textContent = `预计输入 ${budget.estimatedInputTokens ?? '?'} tokens / 上下文 ${budget.contextLimit ?? '?'} · 最大输出 ${budget.maxOutputTokens ?? '?'} tokens；上下文/附件均发送给上述目标。`;
-    document.getElementById('attachment-preview-storage').textContent = refs.some(ref => ref.storageMode === 'memory')
-      ? '仅内存降级模式：不会落盘，也不会伪称已加密；重启后需重新选择。' : '应用管理加密文本副本；清理只作用于应用副本，不删除原文件。';
+    const imageCount = refs.filter(ref => ref.mediaKind === 'image').length;
+    const vision = target.vision || {};
+    if (imageCount) document.getElementById('attachment-preview-target').textContent += ` · 视觉能力：${vision.state || 'unknown'}（${vision.source === 'observed' ? '已观测' : vision.source === 'declared' ? '配置声明，不代表已验证' : '来源未知，未验证'}）`;
+    document.getElementById('attachment-preview-budget').textContent = `预计输入 ${budget.estimatedInputTokens ?? '?'} tokens / 上下文 ${budget.contextLimit ?? '?'} · 最大输出 ${budget.maxOutputTokens ?? '?'} tokens；上下文/附件均发送给上述目标。`
+      + (imageCount ? ` 文本粗估 ${budget.textApprox ?? budget.textEstimatedTokens ?? '?'} tokens；图片 ${budget.imageCount ?? imageCount} 张，PNG 编码 ${budget.imageEncodedBytes ?? '?'} 字节；图片上下文预留 ${budget.imageContextReserve ?? imageCount * 8192} tokens（保守准入预留，不是实际使用量或计费）。` : '');
+    document.getElementById('attachment-preview-storage').textContent = (refs.some(ref => ref.storageMode === 'memory')
+      ? '仅内存降级模式：不会落盘，也不会伪称已加密；重启后需重新选择。' : '应用管理加密附件副本；清理只作用于应用副本，不删除原文件。')
+      + (imageCount ? ' 图片统一为 PNG，清除 EXIF/GPS 等非像素元数据，不缩放、不裁剪；元数据清理不等于视觉脱敏，截图中的密钥、姓名、人脸、地址等仍会外发。必须逐张查看实际像素；历史只保留引用，不会自动重发图片。' : '');
+    document.getElementById('attachment-preview-title').textContent = imageCount ? '确认将选定文本与实际图片发送给模型' : '确认将选定文本发送给模型';
+    document.getElementById('attachment-preview-confirm').textContent = imageCount ? '确认发送上述附件（含图片像素）' : '确认发送上述选定文本';
     const list = document.getElementById('attachment-preview-list'); list.innerHTML = '';
     const select = document.getElementById('attachment-preview-file'); select.innerHTML = '';
     for (const ref of refs) {
       const row = document.createElement('div'); row.className = 'attachment-preview-ref';
       const budget = ref.budget || {};
-      const label = document.createElement('span'); label.textContent = `${ref.name} · 选定 ${budget.selectedChars ?? '?'} 字符 / ${budget.selectedBytes ?? '?'} 字节${budget.truncated ? ' · 已截断（不是完整文件）' : ''}`;
-      const input = document.createElement('input'); input.type = 'number'; input.min = '0'; input.max = String(Math.min(65536, budget.selectedChars || 0)); input.step = '1'; input.value = input.max;
-      input.setAttribute('aria-label', `${ref.name} 缩小选定文本前缀字符数`);
+      const label = document.createElement('span');
+      const image = ref.mediaKind === 'image';
+      label.textContent = image ? `${ref.name} · ${ref.image.width} × ${ref.image.height} 像素 · 源 ${ref.size} 字节 → 发送 PNG ${ref.image.normalizedByteLength} 字节（仅格式/方向与元数据归一化，无裁剪缩放）`
+        : `${ref.name} · 选定 ${budget.selectedChars ?? '?'} 字符 / ${budget.selectedBytes ?? '?'} 字节${budget.truncated ? ' · 已截断（不是完整文件）' : ''}`;
+      const input = document.createElement('input');
+      if (image) { input.type = 'checkbox'; input.checked = true; input.setAttribute('aria-label', `包含图片 ${ref.name}；取消后重新准备`); }
+      else {
+        input.type = 'number'; input.min = '0'; input.max = String(Math.min(65536, budget.selectedChars || 0)); input.step = '1'; input.value = input.max;
+        input.setAttribute('aria-label', `${ref.name} 缩小选定文本前缀字符数`);
+      }
       input.addEventListener('input', () => { current.selectionDirty = true; updateAttachmentPreviewConfirm(); });
-      current.inputs.push({ attachmentId: ref.attachmentId, input }); row.append(label, input); list.appendChild(row);
+      current.inputs.push({ attachmentId: ref.attachmentId, kind: image ? 'image' : 'text', input }); row.append(label, input); list.appendChild(row);
       const option = document.createElement('option'); option.value = ref.attachmentId; option.textContent = ref.name; select.appendChild(option);
     }
     select.value = refs[0]?.attachmentId || '';
@@ -5099,9 +5345,11 @@ function bindAttachmentUi() {
   });
   document.getElementById('attachment-preview-reprepare')?.addEventListener('click', () => {
     const current = attachmentSendPreview.current; if (!current || !current.selectionDirty || !attachmentRequestCurrent(current.entry)) return;
-    if (current.inputs.some(({ input }) => !Number.isSafeInteger(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > Number(input.max))) return toast('只能缩小当前选定前缀，不能增加主进程预算');
-    closeAttachmentSendPreview({ confirmed: false, reprepare: true,
-      selections: current.inputs.map(({ attachmentId, input }) => ({ attachmentId, prefixCodePoints: Number(input.value) })) });
+    if (current.inputs.some(({ kind, input }) => kind !== 'image' && (!Number.isSafeInteger(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > Number(input.max)))) return toast('只能缩小当前选定前缀，不能增加主进程预算');
+    const selections = current.inputs.flatMap(({ attachmentId, kind, input }) => kind === 'image'
+      ? input.checked ? [{ attachmentId, kind: 'image' }] : [] : [{ attachmentId, prefixCodePoints: Number(input.value) }]);
+    if (!selections.length) return toast('请至少保留一个附件，或取消预览后从草稿移除附件');
+    closeAttachmentSendPreview({ confirmed: false, reprepare: true, selections });
   });
   document.getElementById('attachment-preview-file')?.addEventListener('change', () => readAttachmentPreviewPage(0));
   document.getElementById('attachment-preview-truncated')?.addEventListener('change', updateAttachmentPreviewConfirm);
@@ -6178,6 +6426,27 @@ async function openSettings() {
   if (webMaxBytes) webMaxBytes.value = String(settings.webMaxBytes ?? 524288);
   const webMaxChars = document.getElementById('set-web-max-chars');
   if (webMaxChars) webMaxChars.value = String(settings.webMaxChars ?? 15000);
+  const wsEnabled = document.getElementById('set-web-search-enabled');
+  if (wsEnabled) wsEnabled.checked = settings.webSearchEnabled === true;
+  const wsConfirm = document.getElementById('set-web-search-confirm');
+  if (wsConfirm) wsConfirm.checked = settings.webSearchRequireConfirm !== false;
+  const wsProvider = document.getElementById('set-web-search-provider');
+  if (wsProvider) wsProvider.value = settings.webSearchProvider || 'tavily';
+  const wsEndpoint = document.getElementById('set-web-search-endpoint');
+  if (wsEndpoint) wsEndpoint.value = settings.webSearchEndpoint || '';
+  const wsApiKey = document.getElementById('set-web-search-api-key');
+  if (wsApiKey) {
+    wsApiKey.value = '';
+    wsApiKey.dataset.clearRequested = '0';
+  }
+  const wsKeyStatus = document.getElementById('web-search-key-status');
+  if (wsKeyStatus) wsKeyStatus.textContent = settings.webSearchApiKeyConfigured ? '已配置密钥（加密存储）' : '未配置密钥';
+  const wsTestStatus = document.getElementById('web-search-test-status');
+  if (wsTestStatus) wsTestStatus.textContent = '';
+  const wsMaxResults = document.getElementById('set-web-search-max-results');
+  if (wsMaxResults) wsMaxResults.value = String(settings.webSearchMaxResults ?? 5);
+  const wsTimeout = document.getElementById('set-web-search-timeout');
+  if (wsTimeout) wsTimeout.value = String(settings.webSearchTimeoutMs ?? 15000);
   const usageEnabled = document.getElementById('set-usage-enabled');
   if (usageEnabled) usageEnabled.checked = settings.usageEnabled !== false;
   const usageMaxRecords = document.getElementById('set-usage-max-records');
@@ -6365,6 +6634,7 @@ async function refreshHooksSummary() {
 async function refreshUsageSummaryBox() {
   const box = document.getElementById('usage-summary-box');
   if (!box || !window.codex?.usageSummary) return;
+  e11UsageBudgetUi?.mount?.(document.getElementById('e11-usage-budget-root'));
   try {
     const result = await window.codex.usageSummary({ groupBy: 'model' });
     box.textContent = result.ok
@@ -6418,6 +6688,19 @@ async function saveSettingsFromForm() {
     webTimeoutMs: Number(document.getElementById('set-web-timeout')?.value || 15000),
     webMaxBytes: Number(document.getElementById('set-web-max-bytes')?.value || 524288),
     webMaxChars: Number(document.getElementById('set-web-max-chars')?.value || 15000),
+    webSearchEnabled: Boolean(document.getElementById('set-web-search-enabled')?.checked),
+    webSearchRequireConfirm: document.getElementById('set-web-search-confirm')?.checked !== false,
+    webSearchProvider: document.getElementById('set-web-search-provider')?.value || 'tavily',
+    webSearchEndpoint: (document.getElementById('set-web-search-endpoint')?.value || '').trim(),
+    webSearchMaxResults: Number(document.getElementById('set-web-search-max-results')?.value || 5),
+    webSearchTimeoutMs: Number(document.getElementById('set-web-search-timeout')?.value || 15000),
+    ...(() => {
+      const el = document.getElementById('set-web-search-api-key');
+      const val = (el?.value || '').trim();
+      if (val) return { webSearchApiKey: val };
+      if (el?.dataset?.clearRequested === '1') return { clearWebSearchApiKey: true };
+      return {};
+    })(),
     usageEnabled: document.getElementById('set-usage-enabled')?.checked !== false,
     usageMaxRecords: Number(document.getElementById('set-usage-max-records')?.value || 5000),
     usagePricing: (document.getElementById('set-usage-pricing')?.value || '')
@@ -6679,6 +6962,29 @@ function bindEvents() {
   });
   document.getElementById('btn-settings-cancel').addEventListener('click', closeSettings);
   document.getElementById('btn-settings-save').addEventListener('click', () => saveSettingsFromForm().catch((e) => appAlert(e.message)));
+  document.getElementById('btn-web-search-clear-key')?.addEventListener('click', () => {
+    const el = document.getElementById('set-web-search-api-key');
+    if (el) {
+      el.value = '';
+      el.dataset.clearRequested = '1';
+    }
+    const st = document.getElementById('web-search-key-status');
+    if (st) st.textContent = '已标记清除（点击保存生效）';
+  });
+  document.getElementById('btn-web-search-test')?.addEventListener('click', async () => {
+    const st = document.getElementById('web-search-test-status');
+    if (st) st.textContent = '测试中…';
+    const res = await window.codex?.webSearchTest?.({
+      provider: document.getElementById('set-web-search-provider')?.value || 'tavily',
+      endpoint: (document.getElementById('set-web-search-endpoint')?.value || '').trim(),
+      apiKey: (document.getElementById('set-web-search-api-key')?.value || '').trim(),
+    });
+    if (st) {
+      st.textContent = res?.ok
+        ? `连通成功（${res.provider} · ${res.latencyMs}ms）`
+        : `失败：${res?.error || res?.code || '未知错误'}`;
+    }
+  });
   document.getElementById('usage-bar')?.addEventListener('click', showUsageDetails);
   document.getElementById('btn-usage-clear')?.addEventListener('click', async () => {
     if (!(await appConfirm('确定清空全部用量记录？此操作不可撤销。'))) return;
@@ -6769,11 +7075,14 @@ function bindEvents() {
   });
   document.getElementById('btn-bind-project').addEventListener('click', () => { const p = sessionProject(); if (p) bindProjectPath(p.id); });
   document.getElementById('btn-emoji').addEventListener('click', () => document.getElementById('emoji-panel').classList.toggle('hidden'));
-  document.getElementById('btn-image').addEventListener('click', () => toast('E6 图片附件尚未支持：不会读取、上传或持久化图片/base64'));
+  document.getElementById('btn-image').addEventListener('click', () => importTextAttachments(activeSession(), null, 'image'));
   document.getElementById('btn-attach').addEventListener('click', () => importTextAttachments(activeSession()));
   document.getElementById('chat-input').addEventListener('paste', (event) => {
     if (Array.from(event.clipboardData?.items || []).some(item => String(item.type || '').startsWith('image/'))) {
-      event.preventDefault(); toast('E6 图片粘贴尚未支持：不会读取、上传或持久化图片/base64');
+      // A textarea only inserts text. Let a mixed clipboard's ordinary text follow
+      // the native paste path; never read the bitmap or lose the user's text.
+      if (!event.clipboardData?.getData?.('text/plain')) event.preventDefault();
+      toast('剪贴板位图未支持：请保存为 PNG/JPEG 后用图片按钮选择；普通粘贴文本会保留');
     }
   });
   if (typeof bindAttachmentUi === 'function') bindAttachmentUi();
@@ -6898,11 +7207,33 @@ function boot() {
   const ciWatchClock = setInterval(() => ciWatchUi?.tick(), 1000);
   window.addEventListener('beforeunload', () => {
     if (window.E5Attachments) for (const session of sessions) forgetAttachmentSession(session.id);
-    clearInterval(ciWatchClock); ciWatchUi?.close(); prReviewUi?.close(); prAuditUi?.close(); prAuditRecheckUi?.close(); prAuditTrackingUi?.close(); pullRequestDrafts.clear(); pullRequestForm = null;
+    clearInterval(ciWatchClock); ciWatchUi?.close(); prReviewUi?.close(); prAuditUi?.close(); prAuditRecheckUi?.close(); prAuditTrackingUi?.close(); e9PtyUi?.destroy?.(); e10TasksUi?.destroy?.(); e11UsageBudgetUi?.destroy?.(); pullRequestDrafts.clear(); pullRequestForm = null;
   }, { once: true });
   renderEmojiPanel();
   bindEvents();
   bindTerminalPanel();
+  e9PtyUi = window.E9PtyUi?.create?.({
+    document,
+    api: window.codex,
+    getSession: () => activeSession(),
+    getProject: (s) => sessionProject(s),
+    insertToComposer: (snippet) => {
+      const input = document.getElementById('chat-input');
+      if (!input) return;
+      input.value = (input.value || '') + snippet;
+      input.focus();
+    },
+    toast,
+  }) || null;
+  e10TasksUi = window.E10TasksUi?.create?.({
+    api: window.codex,
+    toast,
+  }) || null;
+  e11UsageBudgetUi = window.E11UsageBudgetUi?.create?.({
+    document,
+    api: window.codex,
+    toast,
+  }) || null;
   bindAtComplete();
   // One global chat:event listener; routes by active chatRun / runId (+ terminal-*)
   if (window.codex?.onChatEvent) {

@@ -574,6 +574,8 @@ function boundAgentSystemPrompt(project, settings, opts) {
 }
 
 async function systemFragmentsForTools(registry, ctx, advertisedTools) {
+  // Explicit attachments authorize only the confirmed snapshot, not automatic memory/skill reads.
+  if (ctx.automaticProjectContext === false) return '';
   if (!ctx.modelBinding) return registry.systemFragments(ctx);
   const providers = registry.listProviders?.();
   const route = ctx.extensions.toolRoute;
@@ -754,6 +756,18 @@ async function toolsForSettings(settings, opts = {}) {
   return modelBinding != null ? filterAssistantTools(boundHostTools(tools, ctx), modelBinding) : tools;
 }
 
+/** Known first-turn inputs only: never starts providers, reads memory or opens MCP connections. */
+async function prepareAttachmentAgentRequest({ project, settings, modelBinding, agentMode } = {}) {
+  requireModelBinding(modelBinding);
+  const registry = project?.path ? createDefaultRegistry() : require('./providers').createMemoryOnlyRegistry();
+  const tools = await toolsForSettings(settings, { project, modelBinding, agentMode, registry, extensions: { automaticProjectContext: false } });
+  if (tools.length) assertBindingToolCapability(modelBinding);
+  const systemPrompt = agentSystemPrompt(project, boundSettings(settings, modelBinding), {
+    modelBinding, agentMode, tools, automaticProjectContext: false, verifyCmd: null, subagentDepth: 0, subagentKind: 'explore',
+  });
+  return { systemPrompt, tools: tools.map(tool => ({ name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters })) };
+}
+
 function parseArgs(raw) {
   if (raw == null || raw === '') return {};
   if (typeof raw === 'object') return raw;
@@ -825,6 +839,7 @@ function toolPath(name, args) {
 
 /** Domain-scoped permission key for outbound network tools. */
 function toolScope(name, args) {
+  if (name === 'web_search') return 'web_search';
   if (name !== 'web_fetch') return undefined;
   const checked = checkUrl(String(args?.url || '').trim());
   return checked.ok ? checked.host : undefined;
@@ -872,6 +887,8 @@ function toolSummary(name, args) {
         return `读取网页 ${String(args.url || '?').slice(0, 60)}`;
       }
     }
+    case 'web_search':
+      return `搜索网页: ${String(args.query || '?').replace(/\s+/g, ' ').trim().slice(0, 80)}`;
     case 'remember': {
       const preview = String(args.text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
       return `记住: ${preview}`;
@@ -886,6 +903,14 @@ function toolSummary(name, args) {
 function toolDetail(name, args) {
   if (name === 'run_terminal') return String(args.command || '');
   if (name === 'web_fetch') return String(args.url || '');
+  if (name === 'web_search') {
+    const parts = [`query=${String(args.query || '')}`];
+    if (args.maxResults) parts.push(`maxResults=${args.maxResults}`);
+    if (args.timeRange) parts.push(`timeRange=${args.timeRange}`);
+    if (Array.isArray(args.includeDomains) && args.includeDomains.length) parts.push(`includeDomains=${args.includeDomains.join(',')}`);
+    if (Array.isArray(args.excludeDomains) && args.excludeDomains.length) parts.push(`excludeDomains=${args.excludeDomains.join(',')}`);
+    return parts.join('\n').slice(0, 2000);
+  }
   if (name === 'search_replace') {
     const oldS = String(args.old_string || '');
     const newS = String(args.new_string || '');
@@ -1627,10 +1652,17 @@ async function applyWriteFencesWithGate(projectRoot, content, {
   };
 }
 
-function buildUsageEvent({ settings, messages, msg } = {}) {
+function buildUsageEvent({ settings, messages, msg, attribution } = {}) {
   if (settings?.usageEnabled === false) return null;
   const usage = normalizeUsage(msg?.usage) || estimateUsage(messages, msg?.content);
   const pricing = resolvePricing(settings?.model, settings?.usagePricing);
+  const attr = attribution && typeof attribution === 'object' ? {
+    ...(attribution.projectId ? { projectId: attribution.projectId } : {}),
+    ...(attribution.projectKey ? { projectKey: attribution.projectKey } : {}),
+    ...(attribution.taskId ? { taskId: attribution.taskId } : {}),
+    ...(attribution.subagentId ? { subagentId: attribution.subagentId } : {}),
+    ...(attribution.workflowRunRef ? { workflowRunRef: attribution.workflowRunRef } : {}),
+  } : {};
   return {
     type: AGENT_EVENTS.USAGE,
     kind: 'main',
@@ -1643,6 +1675,7 @@ function buildUsageEvent({ settings, messages, msg } = {}) {
     currency: String(settings?.usageCurrency || '$'),
     contextTokens: usage.inputTokens,
     contextLimit: Number(settings?.compactMaxApproxTokens) || 24000,
+    ...attr,
   };
 }
 
@@ -1659,6 +1692,8 @@ async function callModelTurn({
   streamOptionsFailedOnce,
   modelBinding,
   strict = false,
+  runBudget = null,
+  attribution = null,
 }) {
   if (modelBinding != null) {
     requireModelBinding(modelBinding);
@@ -1690,8 +1725,11 @@ async function callModelTurn({
       },
     });
     if (modelBinding == null) {
-      const event = buildUsageEvent({ settings, messages: working, msg });
-      if (event) onEvent?.(event);
+      const event = buildUsageEvent({ settings, messages: working, msg, attribution });
+      if (event) {
+        runBudget?.recordAttemptUsage?.(event);
+        onEvent?.(event);
+      }
     }
     return { msg, streamFailedOnce, streamOptionsFailedOnce };
   }
@@ -1699,8 +1737,11 @@ async function callModelTurn({
   const useStream = !streamFailedOnce;
   const includeUsage = !streamOptionsFailedOnce;
   const emitUsage = (msg) => {
-    const event = buildUsageEvent({ settings, messages: working, msg });
-    if (event) onEvent?.(event);
+    const event = buildUsageEvent({ settings, messages: working, msg, attribution });
+    if (event) {
+      runBudget?.recordAttemptUsage?.(event);
+      onEvent?.(event);
+    }
   };
   /** True if any text-delta was already pushed for this turn (avoid full re-emit on fallback). */
   let emittedStreamText = false;
@@ -1721,7 +1762,7 @@ async function callModelTurn({
     emitUsage(msg);
     return { msg, streamFailedOnce, streamOptionsFailedOnce };
   } catch (err) {
-    if (typeof err?.code === 'string' && err.code.startsWith('MODEL_')) throw err;
+    if (typeof err?.code === 'string' && (err.code.startsWith('MODEL_') || err.code.startsWith('BUDGET_'))) throw err;
     if (err?.code === 'ABORTED' || err?.name === 'AbortError' || signal?.aborted) {
       const e = new Error('已停止');
       e.code = 'ABORTED';
@@ -1784,6 +1825,7 @@ async function runAgentLoop({
   extensions: extensionsOpt,
   modelBinding,
   automaticProjectContext = true,
+  runBudget: runBudgetOpt,
 }) {
   modelBinding = modelBinding ?? extensionsOpt?.modelBinding;
   if (modelBinding != null) {
@@ -1815,6 +1857,15 @@ async function runAgentLoop({
   // Skills trigger matching: last user message text for system fragment
   extensions.userPromptText = automaticProjectContext === false ? '' : extractLastUserText(messages);
   extensions.automaticProjectContext = automaticProjectContext !== false;
+  const runBudget = runBudgetOpt || extensions.runBudget || null;
+  if (runBudget) extensions.runBudget = runBudget;
+  const attribution = {
+    ...(project?.id ? { projectId: String(project.id) } : {}),
+    ...(project?.path ? { projectKey: String(project.path) } : {}),
+    ...(extensions.attribution && typeof extensions.attribution === 'object' ? extensions.attribution : {}),
+    ...(extensions.subagentId ? { subagentId: String(extensions.subagentId) } : {}),
+  };
+  if (Object.keys(attribution).length) extensions.attribution = attribution;
 
   const rawTurns = Number(settings.maxAgentTurns);
   // 0 = unlimited; otherwise clamp 1..50 for safety when user sets a number
@@ -1928,7 +1979,7 @@ async function runAgentLoop({
           role: 'system',
           content: systemContent,
         },
-        ...messages.map((m) => ({ role: m.role, content: String(m.content || '') })),
+        ...messages.map((m) => ({ role: m.role, content: Array.isArray(m.content) ? (require('./image-contract').inspectImageMessages([m]), m.content) : String(m.content || '') })),
       ];
 
       let toolsSupported = true;
@@ -1937,6 +1988,10 @@ async function runAgentLoop({
 
       for (let turn = 1; unlimited || turn <= maxTurns; turn++) {
       assertNotAborted(signal);
+      if (runBudget) {
+        await runBudget.checkPreflightOrWait({ stepDelta: 1 });
+        runBudget.recordStep(1);
+      }
       let msg;
       try {
         const called = await callModelTurn({
@@ -1952,12 +2007,14 @@ async function runAgentLoop({
           onEvent,
           streamFailedOnce,
           streamOptionsFailedOnce,
+          runBudget,
+          attribution,
         });
         msg = called.msg;
         streamFailedOnce = called.streamFailedOnce;
         streamOptionsFailedOnce = called.streamOptionsFailedOnce;
       } catch (err) {
-        if (modelBinding != null || (typeof err?.code === 'string' && err.code.startsWith('MODEL_'))) throw err;
+        if (modelBinding != null || (typeof err?.code === 'string' && (err.code.startsWith('MODEL_') || err.code.startsWith('BUDGET_')))) throw err;
         if (err?.code === 'ABORTED' || err?.name === 'AbortError' || signal?.aborted) {
           const e = new Error('已停止');
           e.code = 'ABORTED';
@@ -1989,6 +2046,8 @@ async function runAgentLoop({
             onEvent,
             streamFailedOnce,
             streamOptionsFailedOnce,
+            runBudget,
+            attribution,
           });
           msg = called.msg;
           streamFailedOnce = called.streamFailedOnce;
@@ -2021,6 +2080,10 @@ async function runAgentLoop({
           assertBoundToolAllowed(name, modelBinding, advertisedTools, mode);
           const args = parseArgs(tc.function?.arguments ?? tc.arguments);
           assertNotAborted(signal);
+          if (runBudget) {
+            await runBudget.checkPreflightOrWait({ toolCallDelta: 1 });
+            runBudget.recordToolCall(1);
+          }
 
           const risk = riskForTool(name);
           const summary = toolSummary(name, args);
@@ -2647,6 +2710,7 @@ module.exports = {
   runAgentLoop,
   parseTextToolCalls,
   toolsForSettings,
+  prepareAttachmentAgentRequest,
   TOOL_DEFS,
   executeToolFixed,
   createDefaultRegistry,

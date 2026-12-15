@@ -83,6 +83,10 @@ test('renderer approval freezes correlated request before IPC, creates no preacc
     setTimeout, clearTimeout, console, Date, sessions: state.sessions, chatState: state,
     activeSessionId: 's', sending: false, chatRun: null,
     modelManager: { getState: () => ({ revision: 7 }) },
+    // Approval unit fixture already has a persisted text-only draft; attachment UI is tested separately.
+    persistActiveDraft: () => ({ ok: true }),
+    currentAttachmentRefs: current => state.draftsBySession[current.id].attachmentRefs,
+    sessionAgentMode: current => current.agentMode || 'agent',
     pendingChatRequests: new Map(), activeForegroundTask: null,
     chatOutboxStore: { fail: () => assert.fail('Plan preflight must not consume or fail a composer outbox') },
     window: { E4ChatState: chat, codex: { messageSchema: schema, approvePlan: async (payload) => {
@@ -132,6 +136,7 @@ test('renderer approval freezes correlated request before IPC, creates no preacc
   });
   const code = part('function waitForChatRunEvents(', 'function createAssistantRunPlaceholder(')
     + part('async function approvePlanFromCard(', '\nfunction renderVerifyStrip')
+    + part('async function prepareAttachmentRequest(', '\nfunction rejectChatEntry(')
     + part('function rejectChatEntry(', '\nfunction bindEvents()');
   vm.runInContext(code, context);
   for (let attempt = 0; attempt < 2; attempt++) {

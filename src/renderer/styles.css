@@ -2116,3 +2116,47 @@ html, body {
     grid-column: 1;
   }
 }
+
+/* Phase E9 PTY Interactive Terminal */
+.term-mode-switch { display: inline-flex; gap: 4px; margin-left: 6px; }
+.term-mode-btn { font-size: 11px; padding: 2px 8px; border: 1px solid #b9cce0; background: #f3f7fb; color: #244; border-radius: 3px; cursor: pointer; }
+.term-mode-btn.active { background: #1e6fd9; color: #fff; border-color: #1558b0; }
+.pty-badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; font-weight: 600; margin-left: 6px; }
+.pty-badge-isolated { background: #dff4e4; color: #155724; border: 1px solid #9fd4ad; }
+.pty-badge-write { background: #fff3cd; color: #7a5200; border: 1px solid #e6c665; }
+.pty-badge-host { background: #fde2e1; color: #9c1c1c; border: 1px solid #e59898; }
+.pty-other-count { font-size: 11px; color: #567; margin-left: 6px; }
+.pty-terminal-body { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; }
+.pty-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pty-select { font-size: 11px; padding: 2px 4px; border: 1px solid #b9cce0; border-radius: 3px; background: #fff; }
+.pty-status-text { font-size: 11px; color: #567; margin-left: auto; }
+.pty-tab-bar { display: flex; flex-wrap: wrap; gap: 4px; min-height: 22px; }
+.pty-tab { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; padding: 2px 8px; border: 1px solid #c3d4e6; border-radius: 3px; background: #eef4fa; cursor: pointer; }
+.pty-tab.active { background: #1c2430; color: #e6edf3; border-color: #1c2430; }
+.pty-tab-close { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; }
+.pty-screen { height: 190px; overflow-y: auto; background: #0d1117; color: #e6edf3; font-family: Consolas, 'Courier New', monospace; font-size: 12px; line-height: 18px; padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; outline: none; }
+.pty-screen:focus { box-shadow: 0 0 0 2px rgba(30, 111, 217, 0.45); }
+.pty-line { min-height: 18px; }
+.pty-empty-hint { color: #8b949e; padding: 12px 4px; }
+.pty-paste-preview { max-height: 200px; overflow: auto; background: #0d1117; color: #e6edf3; padding: 8px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+#btn-pty-secret.active { background: #7a1c1c; color: #fff; border-color: #5c1212; }
+
+/* Phase E11 Usage Diagnostics & Budget Panel */
+.e11-panel { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; padding: 8px; border: 1px solid #d4e0ec; border-radius: 6px; background: #f8fbfe; font-size: 12px; }
+.e11-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.e11-select { font-size: 12px; padding: 3px 6px; border: 1px solid #b9cce0; border-radius: 4px; background: #fff; }
+.e11-btn { font-size: 11px; padding: 3px 8px; }
+.e11-diag-summary { color: #244; font-weight: 500; }
+.e11-flag-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
+.e11-flag-warn { color: #8a5300; }
+.e11-flag-info { color: #2c5282; }
+.e11-group-list { display: flex; flex-direction: column; gap: 2px; max-height: 120px; overflow-y: auto; }
+.e11-group-row { display: flex; justify-content: space-between; gap: 8px; padding: 2px 4px; border-bottom: 1px dashed #e1ebf4; }
+.e11-group-key { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.e11-group-val { color: #456; white-space: nowrap; font-family: Consolas, monospace; font-size: 11px; }
+.e11-budgets { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.e11-subtitle { font-weight: 600; color: #1b365d; }
+.e11-budget-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: 4px; border: 1px solid #cbd9e8; background: #fff; }
+.e11-budget-paused { border-color: #e6c665; background: #fff9e6; }
+.e11-budget-stopped { border-color: #e59898; background: #fdecec; }
+.e11-budget-actions { display: inline-flex; gap: 4px; }

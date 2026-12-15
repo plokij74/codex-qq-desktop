@@ -147,6 +147,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 
 ## E6：图片多模态
 
+设计规格见 [E6 spec](<../specs/2026-11-09-phase-e6-image-multimodal-design.md>)。实施计划见 [E6 plan](<2026-11-09-phase-e6-image-multimodal.md>)。图片代码已实施；修复后的完整串行回归为 2197 pass / 0 fail / 1 skip，并已补充真实 Windows decoder 故障/资源边界、DPAPI 迁移与冷存储恢复、实际 Electron 三协议及生命周期证据，详见 [E6 实现与验证记录](<2026-11-10-e6-implementation-verification.md>)。各项证据边界及剩余验证均在记录中列明；真实视觉外发仍未授权/未执行，E6 总阶段保持未完成。
+
 前置：E4、E5。
 
 - 支持真实静态图像输入，向适配器生成图像与文本 content parts，而非 Markdown/base64 文本。
@@ -158,6 +160,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 验收：请求级断言存在真实图像 parts；真实视觉模型识别事先准备的图像细节；不支持、损坏、超限、缓存缺失和隐私保护都有反向测试。
 
 ## E7：复杂文档、OCR、压缩包与媒体解析
+
+设计规格见 [E7 spec](<../specs/2026-12-10-phase-e7-complex-documents-ocr-archives-media-design.md>)。实施计划见 [E7 plan](<2026-12-10-phase-e7-complex-documents-ocr-archives-media.md>)。当前仅完成设计规格与实施计划定稿，尚未开始代码实施或验证，E7 保持未完成。
 
 前置：E3、E5、E6。
 
@@ -184,6 +188,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 
 ## E9：PTY 交互终端
 
+设计规格见 [E9 spec](<../specs/2026-12-14-phase-e9-pty-terminal-design.md>)。实施计划见 [E9 plan](<2026-12-14-phase-e9-pty-terminal.md>)。当前仅完成设计规格与实施计划定稿，尚未开始代码实施或验证，E9 保持未完成。
+
 前置：E2、E3。E2 先定义供 E9/E10 共用的任务标识、取消与事件接口；E9 不等待 E10 完整交付。
 
 - 保留一次性命令工具，同时增加真正 PTY：持续 shell、stdin、窗口尺寸、ANSI 输出、Ctrl+C、退出码、会话关闭与进程树管理。
@@ -194,6 +200,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 验收：交互式程序、输入、resize、中止、退出、中文/ANSI、切换项目和关闭应用均有真实进程测试；不是只把原 spawn 包装成终端 UI。
 
 ## E10：通用后台任务、进程管理与重启恢复
+
+设计规格见 [E10 spec](<../specs/2026-12-15-phase-e10-background-tasks-process-recovery-design.md>)。实施计划见 [E10 plan](<2026-12-15-phase-e10-background-tasks-process-recovery.md>)。当前仅完成设计规格与实施计划定稿，尚未开始代码实施或验证，E10 保持未完成。
 
 前置：E2、E3、E9。
 
@@ -206,6 +214,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 验收：页面切换、重启、断网和任务结果认领均不串会话；取消能验证真实结果；任务恢复不重复启动、提交或外发。
 
 ## E11：用量、缓存计价、预算与诊断
+
+设计规格见 [E11 spec](<../specs/2026-12-15-phase-e11-usage-pricing-budget-diagnostics-design.md>)。实施计划见 [E11 plan](<2026-12-15-phase-e11-usage-pricing-budget-diagnostics.md>)。当前仅完成设计规格与实施计划定稿，尚未开始代码实施或验证，E11 保持未完成。
 
 前置：E2、E4、E10。
 

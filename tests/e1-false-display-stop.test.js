@@ -25,8 +25,9 @@ describe('E1 False Display Stop (G09 / Stop Bleeding)', () => {
     assert.match(appSource, /模拟|示例/);
   });
 
-  it('file upload provides clarity that non-image file content is not yet read by model', () => {
-    assert.match(appSource, /待 E5|待 E7/);
+  it('attachment upload requires preview confirmation and never claims restored metadata was read', () => {
+    assert.match(appSource, /发送前仍需预览确认/);
+    assert.match(appSource, /历史引用待恢复：仅保留元数据，不会自动读取/);
   });
 
   it('seed data clarifies that initial KV and sessions are templates rather than live inspection results', () => {

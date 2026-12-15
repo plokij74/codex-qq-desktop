@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { isResolvedModelBinding, normalizeModelEndpoint } = require('./model-profiles');
 const { getModelAdapter } = require('./model-adapters');
-const { LIMITS, ModelError, requireValue, record, bytes, boundedInteger, unavailableUsage, normalizeUsage, normalizeMessages, normalizeTools, validateToolCalls, safeError } = require('./model-adapters/common');
+const { LIMITS, ModelError, requireValue, record, bytes, boundedInteger, normalizeUsage, normalizeMessages, normalizeSizingMessages, normalizeTools, validateToolCalls, safeError, inspectImageMessages, encodeUserContent } = require('./model-adapters/common');
 const { createRequestContext } = require('./model-adapters/transport');
 const { publicModelSource } = require('./model-runtime');
 const { createModelOperationBudget, assertModelOperationBudget, modelOperationContextLimit, measureModelJson } = require('./model-operation-budget');
@@ -78,11 +78,15 @@ function prepareRequest(binding, raw, purpose, diagnosticCheck) {
 }
 
 /** Pure acceptance checks: no credential resolution, network, callbacks or physical attempt. */
-function preflightModelRequest({ binding, messages: inputMessages, tools: inputTools = [], request: rawRequest = {}, purpose = 'workload', diagnosticCheck, operationBudget } = {}) {
+function preflightModelRequest(options = {}) { return prepareModelRequest(options); }
+function prepareModelRequest({ binding, messages: inputMessages, tools: inputTools = [], request: rawRequest = {}, purpose = 'workload', diagnosticCheck, operationBudget } = {}, sizingOnly = false) {
   requireValue(isResolvedModelBinding(binding), 'MODEL_BINDING_INVALID', 'A main-process resolved model binding is required.');
   assertModelOperationBudget(operationBudget);
   const prepared = prepareRequest(binding, rawRequest, purpose, diagnosticCheck);
-  const messages = normalizeMessages(inputMessages);
+  const sizing = sizingOnly ? normalizeSizingMessages(inputMessages) : undefined;
+  const messages = sizing ? sizing.messages : normalizeMessages(inputMessages);
+  const imageInfo = sizing ? sizing.imageInfo : inspectImageMessages(messages);
+  if (imageInfo.imageCount) requireCapability(capability(binding, 'vision') === 'supported', binding, 'vision', 'Image inputs require a supported vision capability.');
   const tools = normalizeTools(inputTools);
   if (purpose === 'diagnostic') {
     requireValue(tools.length === 0 || diagnosticCheck === 'nativeTools' && tools.length === 1 && tools[0].name === 'synthetic_echo', 'MODEL_INPUT_INVALID', 'Only the internal synthetic tool is accepted by a native-tools diagnosis.');
@@ -99,11 +103,12 @@ function preflightModelRequest({ binding, messages: inputMessages, tools: inputT
   }
   const wireTools = native || prepared.bypass('nativeTools') ? tools : [];
   let operation;
-  if (operationBudget !== undefined) {
-    const contextLimit = modelOperationContextLimit(operationBudget, binding);
-    const measured = measureModelJson({ messages, tools: wireTools }, { maxRequestBytes: prepared.limits.maxRequestBytes, contextLimit, maxOutputTokens: prepared.request.maxOutputTokens });
+  if (!sizingOnly && (operationBudget !== undefined || imageInfo.imageCount)) {
+    const contextLimit = operationBudget !== undefined ? modelOperationContextLimit(operationBudget, binding) : binding.capabilities.contextWindow?.tokens || 32000;
+    const projection = imageInfo.imageCount ? messages.map((message) => ({ ...message, content: Array.isArray(message.content) ? encodeUserContent(message.content, binding.protocol, sizingOnly) : message.content })) : messages;
+    const measured = measureModelJson({ messages: projection, tools: wireTools }, { maxRequestBytes: prepared.limits.maxRequestBytes, contextLimit, maxOutputTokens: prepared.request.maxOutputTokens });
     operation = { contextLimit, requestBytes: measured.requestBytes, approxInputTokens: measured.approxInputTokens };
-  } else {
+  } else if (!sizingOnly) {
     const projection = JSON.stringify({ messages, tools: wireTools });
     requireValue(bytes(projection) <= prepared.limits.maxRequestBytes, 'MODEL_LIMIT_EXCEEDED', 'The model request exceeds its body limit.');
     const window = binding.capabilities.contextWindow?.tokens;
@@ -111,7 +116,23 @@ function preflightModelRequest({ binding, messages: inputMessages, tools: inputT
   }
   const url = normalizeModelEndpoint(binding.protocol, binding.baseUrl);
   if (binding.auth.kind !== 'none') requireValue(binding.auth.secretRef && binding.auth.credentialOrigin === new URL(url).origin, 'MODEL_AUTH_REQUIRED', 'A usable credential is required for the selected provider.');
-  return { messages, tools: wireTools, request: prepared.request, timeoutMs: prepared.timeoutMs, limits: prepared.limits, url, ...(operation ? { operation } : {}) };
+  return { messages, tools: wireTools, request: prepared.request, timeoutMs: prepared.timeoutMs, limits: prepared.limits, url, imageInfo, ...(operation ? { operation } : {}) };
+}
+
+/** Metadata-only first-request sizing. The caller must supply the exact host
+ * system/messages/tool snapshot; this never grants authority to dispatch images.
+ * Image parts use {type:'image',image:{normalizedByteLength}}; no bytes are read,
+ * handles minted, credentials resolved, or encoded body returned/retained. */
+function measureModelRequest(options = {}) {
+  requireValue(record(options), 'MODEL_INPUT_INVALID', 'Invalid request measurement options.');
+  requireValue(options.providerState === undefined, 'MODEL_INPUT_INVALID', 'Pre-admission measurement cannot consume provider state.');
+  const { binding, contextLimit } = options;
+  requireValue(contextLimit === undefined || Number.isSafeInteger(contextLimit) && contextLimit > 0, 'MODEL_INPUT_INVALID', 'Invalid measurement context limit.');
+  const prepared = prepareModelRequest(options, true);
+  const declaredWindow = binding.capabilities.contextWindow?.tokens;
+  const ceiling = Math.min(contextLimit ?? Infinity, options.operationBudget ? modelOperationContextLimit(options.operationBudget, binding) : (declaredWindow || 32000));
+  const body = getModelAdapter(binding.protocol).buildRequestBody({ binding, messages: prepared.messages, tools: prepared.tools, request: prepared.request, sizingOnly: true });
+  return Object.freeze({ ...measureModelJson(body, { maxRequestBytes: prepared.limits.maxRequestBytes, contextLimit: ceiling, maxOutputTokens: prepared.request.maxOutputTokens }), contextLimit: ceiling, maxOutputTokens: prepared.request.maxOutputTokens });
 }
 
 async function invokeModelTurn({ binding, messages: inputMessages, tools: inputTools = [], request: rawRequest = {}, signal, onEvent, fetchFn, resolveCredential, purpose = 'workload', diagnosticCheck, providerState, operationBudget } = {}) {
@@ -137,17 +158,19 @@ async function invokeModelTurn({ binding, messages: inputMessages, tools: inputT
       }
       return headers;
     };
+    const guardedWire = operationBudget !== undefined || prepared.imageInfo.imageCount > 0;
     context = createRequestContext({ signal, timeoutMs: prepared.timeoutMs, limits: prepared.limits, onEvent,
-      ...(operationBudget === undefined ? {} : { operationBudget, operationInfo: { protocol: binding.protocol, model: binding.model, contextLimit: prepared.operation.contextLimit, maxOutputTokens: prepared.request.maxOutputTokens }, resolveHeaders, deadlineAt: rawRequest.deadlineAt ?? rawRequest.deadlineMs }) });
+      imageInfo: prepared.imageInfo, validateImages: () => inspectImageMessages(messages),
+      ...(guardedWire ? { operationBudget, operationInfo: { protocol: binding.protocol, model: binding.model, contextLimit: prepared.operation.contextLimit, maxOutputTokens: prepared.request.maxOutputTokens }, resolveHeaders, deadlineAt: rawRequest.deadlineAt ?? rawRequest.deadlineMs } : {}) });
     context.check();
     if (operationBudget !== undefined) await context.check({ stage: 'prepare', requestBytes: prepared.operation.requestBytes, approxInputTokens: prepared.operation.approxInputTokens });
     context.check();
-    const headers = operationBudget === undefined ? await resolveHeaders() : {};
+    const headers = guardedWire ? {} : await resolveHeaders();
     const result = await adapter.invoke({ binding, messages, tools, request: prepared.request, headers, url, context, fetchFn, providerState,
       onAttempt: () => { requireValue(!attemptId, 'MODEL_PROTOCOL_ERROR', 'Automatic model retries are disabled.'); attemptId = randomUUID(); return attemptId; } });
     nextState = result.providerState; context.check();
     const toolCalls = validateToolCalls(result.toolCalls, tools, result.finishReason, prepared.limits.maxArgumentsBytes);
-    const usage = normalizeUsage(binding.protocol, result.rawUsage, messages, result.content, true);
+    const usage = normalizeUsage(binding.protocol, result.rawUsage, messages, result.content, true, context.imageInfo);
     // Do not publish success or executable tools until cleanup has completed.
     // A parent abort/deadline during cleanup must pass through the same error
     // normalization, usage attribution and continuation invalidation path.
@@ -161,7 +184,7 @@ async function invokeModelTurn({ binding, messages: inputMessages, tools: inputT
     if (attemptId) {
       normalized.attemptId = attemptId; normalized.modelSource = modelSource;
       normalized.usage = normalized.code === 'MODEL_EMPTY_RESPONSE' && context?.validatedUsage !== undefined
-        ? normalizeUsage(binding.protocol, context.validatedUsage, [], '', false) : unavailableUsage();
+        ? normalizeUsage(binding.protocol, context.validatedUsage, [], '', false, context.imageInfo) : normalizeUsage(binding.protocol, undefined, [], '', false, context.imageInfo);
     }
     if (context?.partialOutput) normalized.partialOutput = context.partialOutput;
     throw normalized;
@@ -170,4 +193,4 @@ async function invokeModelTurn({ binding, messages: inputMessages, tools: inputT
 
 // The sole snake_case boundary lives in llm-client; keep this main-process integration export lazy.
 function createModelChatFunction(options) { return require('./llm-client').createModelChatFunction(options); }
-module.exports = { invokeModelTurn, preflightModelRequest, createModelChatFunction, createModelOperationBudget, publicModelSource, ModelError, MODEL_LIMITS: LIMITS };
+module.exports = { invokeModelTurn, preflightModelRequest, measureModelRequest, createModelChatFunction, createModelOperationBudget, publicModelSource, ModelError, MODEL_LIMITS: LIMITS };

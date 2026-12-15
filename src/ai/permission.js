@@ -35,7 +35,7 @@ function riskForTool(toolName) {
   if (name.startsWith('mcp_')) return 'mcp';
   if (READ_TOOLS.has(name)) return 'read';
   if (WRITE_TOOLS.has(name)) return 'write';
-  if (name === 'web_fetch') return 'network';
+  if (name === 'web_fetch' || name === 'web_search') return 'network';
   if (name === 'delete_path') return 'delete';
   if (name === 'run_terminal') return 'terminal';
   if (name === 'verification_start') return 'terminal';
@@ -100,6 +100,8 @@ function createPermissionGate({
   terminalRequireConfirm = true,
   webEnabled = false,
   webRequireConfirm = true,
+  webSearchEnabled = false,
+  webSearchRequireConfirm = true,
   // Some capabilities (MCP sampling) are always interactive, including in
   // full-auto mode. The risk branch below also gives them server-scoped
   // allow_session memory without weakening ordinary tool policy.
@@ -304,13 +306,18 @@ function createPermissionGate({
     // Network access has its own switch and approval policy. In particular,
     // read-only protects disk writes but still requires approval for egress.
     if (effectiveRisk === 'network') {
-      if (webEnabled === false) {
+      const isSearch = tool === 'web_search';
+      if (isSearch && webSearchEnabled === false) {
+        return { allowed: false, reason: '网页搜索未启用，请在设置中打开' };
+      }
+      if (!isSearch && webEnabled === false) {
         return { allowed: false, reason: '网页访问未启用，请在设置中打开' };
       }
-      if (permissionMode === 'full-auto' && webRequireConfirm === false) {
+      const requireConfirm = isSearch ? webSearchRequireConfirm : webRequireConfirm;
+      if (permissionMode === 'full-auto' && requireConfirm === false) {
         return { allowed: true };
       }
-      const allowKey = scope ? `network:${scope}` : 'network';
+      const allowKey = scope ? `network:${scope}` : (isSearch ? 'network:web_search' : 'network');
       if (isSessionAllowed(sessionKey, allowKey, effProjectId)) {
         return { allowed: true };
       }

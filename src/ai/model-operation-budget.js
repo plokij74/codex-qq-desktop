@@ -2,11 +2,12 @@
 
 // Main-only authority. Serialized/spread descriptors cannot acquire this brand.
 const { isResolvedModelBinding } = require('./model-profiles');
-const { LIMITS, ModelError, requireValue, record } = require('./model-adapters/common');
+const { LIMITS, ModelError, requireValue, record, imageWireInfo } = require('./model-adapters/common');
 const BUDGETS = new WeakSet();
 const CALLBACKS = new WeakMap();
 const UNKNOWN_CONTEXT_LIMIT = 32000;
 const SUMMARY_KEYS = ['count', 'rawBytes', 'selectedBytes', 'selectedChars', 'truncatedCount'];
+const IMAGE_SUMMARY_KEYS = ['imageCount', 'imageEncodedBytes', 'imageContextReserve'];
 const ATTACHMENT_CODES = new Set([
   'ATTACHMENT_TYPE_UNSUPPORTED', 'ATTACHMENT_ENCODING_INVALID', 'ATTACHMENT_FILE_LIMIT',
   'ATTACHMENT_SELECTION_LIMIT', 'ATTACHMENT_TEXT_LIMIT', 'ATTACHMENT_CAPTURE_BUSY',
@@ -15,7 +16,13 @@ const ATTACHMENT_CODES = new Set([
   'ATTACHMENT_PREVIEW_REQUIRED', 'ATTACHMENT_PREVIEW_STALE', 'ATTACHMENT_PREVIEW_EXPIRED',
   'ATTACHMENT_PREVIEW_USED', 'ATTACHMENT_MISSING', 'ATTACHMENT_CORRUPT', 'ATTACHMENT_EXPIRED',
   'ATTACHMENT_DELETED', 'ATTACHMENT_CACHE_LIMIT', 'ATTACHMENT_STORAGE_UNAVAILABLE',
-  'ATTACHMENT_COMPACT_MANIFEST_LIMIT',
+  'ATTACHMENT_COMPACT_MANIFEST_LIMIT', 'ATTACHMENT_IMAGE_INVALID', 'ATTACHMENT_IMAGE_DIMENSIONS',
+  'ATTACHMENT_IMAGE_LIMIT', 'ATTACHMENT_IMAGE_DECODER_UNAVAILABLE', 'ATTACHMENT_IMAGE_DECODE_TIMEOUT', 'ATTACHMENT_IMAGE_RANGE_UNSUPPORTED',
+  'ATTACHMENT_DOCUMENT_UNSUPPORTED', 'ATTACHMENT_DOCUMENT_MACRO_BLOCKED', 'ATTACHMENT_DOCUMENT_ENCRYPTED',
+  'ATTACHMENT_DOCUMENT_CORRUPT', 'ATTACHMENT_DOCUMENT_LIMIT', 'ATTACHMENT_ARCHIVE_TRAVERSAL',
+  'ATTACHMENT_ARCHIVE_BOMB', 'ATTACHMENT_ARCHIVE_ENCRYPTED', 'ATTACHMENT_OCR_UNAVAILABLE',
+  'ATTACHMENT_OCR_EMPTY', 'ATTACHMENT_MEDIA_UNSUPPORTED', 'ATTACHMENT_MEDIA_DURATION_LIMIT',
+  'ATTACHMENT_PARSER_UNAVAILABLE', 'ATTACHMENT_PARSE_TIMEOUT',
 ]);
 function positive(value) { return Number.isSafeInteger(value) && value > 0; }
 function isModelOperationBudget(value) { return Boolean(value && typeof value === 'object' && BUDGETS.has(value)); }
@@ -38,23 +45,26 @@ function modelOperationContextLimit(operationBudget, binding) {
  */
 function createModelOperationBudget(options = {}) {
   requireValue(record(options), 'MODEL_INPUT_INVALID', 'Invalid model operation budget.');
-  const { contextLimit, binding, compactMaxApproxTokens, check, onDispatch, attachmentSummary, reserveWire } = options;
+  const { contextLimit, binding, compactMaxApproxTokens, check, onDispatch, attachmentSummary, reserveWire, runBudget } = options;
   requireValue(contextLimit === undefined || positive(contextLimit), 'MODEL_INPUT_INVALID', 'Invalid operation context limit.');
   requireValue(compactMaxApproxTokens === undefined || positive(compactMaxApproxTokens), 'MODEL_INPUT_INVALID', 'Invalid explicit operation context limit.');
   requireValue(binding === undefined || isResolvedModelBinding(binding), 'MODEL_BINDING_INVALID', 'A main-process resolved model binding is required.');
   requireValue(typeof check === 'function', 'MODEL_INPUT_INVALID', 'An operation dispatch guard is required.');
   requireValue(onDispatch === undefined || typeof onDispatch === 'function', 'MODEL_INPUT_INVALID', 'Invalid operation dispatch observer.');
   requireValue(reserveWire === undefined || typeof reserveWire === 'function', 'MODEL_INPUT_INVALID', 'Invalid operation wire reservation.');
+  requireValue(runBudget === undefined || (typeof runBudget === 'object' && typeof runBudget.checkPreflight === 'function'), 'MODEL_INPUT_INVALID', 'Invalid run budget controller.');
   const ceilings = [contextLimit, compactMaxApproxTokens].filter((value) => value !== undefined);
   if (binding) ceilings.push(positive(binding.capabilities?.contextWindow?.tokens) ? binding.capabilities.contextWindow.tokens : UNKNOWN_CONTEXT_LIMIT);
   requireValue(ceilings.length > 0, 'MODEL_INPUT_INVALID', 'An operation context limit or resolved binding is required.');
   let summary;
   if (attachmentSummary !== undefined) {
-    requireValue(record(attachmentSummary) && Object.keys(attachmentSummary).every((key) => SUMMARY_KEYS.includes(key)) && SUMMARY_KEYS.every((key) => Number.isSafeInteger(attachmentSummary[key]) && attachmentSummary[key] >= 0), 'MODEL_INPUT_INVALID', 'Invalid attachment input summary.');
-    summary = Object.freeze(Object.fromEntries(SUMMARY_KEYS.map((key) => [key, attachmentSummary[key]])));
+    requireValue(record(attachmentSummary), 'MODEL_INPUT_INVALID', 'Invalid attachment input summary.');
+    const keys = [...SUMMARY_KEYS, ...IMAGE_SUMMARY_KEYS.filter((key) => Object.hasOwn(attachmentSummary, key))];
+    requireValue(record(attachmentSummary) && Object.keys(attachmentSummary).every((key) => keys.includes(key)) && keys.every((key) => Number.isSafeInteger(attachmentSummary[key]) && attachmentSummary[key] >= 0), 'MODEL_INPUT_INVALID', 'Invalid attachment input summary.');
+    summary = Object.freeze(Object.fromEntries(keys.map((key) => [key, attachmentSummary[key]])));
   }
   const result = Object.freeze({ contextLimit: Math.min(...ceilings), ...(summary ? { attachmentSummary: summary } : {}) });
-  BUDGETS.add(result); CALLBACKS.set(result, { check, onDispatch, reserveWire }); return result;
+  BUDGETS.add(result); CALLBACKS.set(result, { check, onDispatch, reserveWire, runBudget }); return result;
 }
 function operationError(error) {
   const code = ATTACHMENT_CODES.has(error?.publicCode) ? error.publicCode : error?.code;
@@ -68,8 +78,15 @@ function descriptor(operationBudget, info) {
 }
 async function checkModelOperationBudget(operationBudget, info) {
   assertModelOperationBudget(operationBudget);
-  try { await CALLBACKS.get(operationBudget).check(descriptor(operationBudget, info)); }
-  catch (error) { throw operationError(error); }
+  const entry = CALLBACKS.get(operationBudget);
+  try {
+    await entry.check(descriptor(operationBudget, info));
+    if (entry.runBudget) {
+      entry.runBudget.checkPreflight({
+        estimatedTokens: Number.isSafeInteger(info?.approxInputTokens) ? info.approxInputTokens : 0,
+      });
+    }
+  } catch (error) { throw operationError(error); }
 }
 async function reserveModelOperationWire(operationBudget, info) {
   const reserve = CALLBACKS.get(operationBudget)?.reserveWire;
@@ -86,7 +103,7 @@ function notifyModelOperationDispatch(operationBudget, info) {
 }
 /** Count ordinary adapter JSON without allocating an encoded body; cap before copy. */
 function measureModelJson(value, { maxRequestBytes = LIMITS.maxRequestBytes, contextLimit, maxOutputTokens = 0 } = {}) {
-  let jsonCodeUnits = 0; let requestBytes = 0; const active = new WeakSet();
+  let jsonCodeUnits = 0; let requestBytes = 0; let imageCount = 0; let imageBytes = 0; let imageEncodedBytes = 0; let imageStringUnits = 0; const active = new WeakSet();
   function add(units, size = units) {
     jsonCodeUnits += units; requestBytes += size;
     requireValue(requestBytes <= maxRequestBytes, 'MODEL_LIMIT_EXCEEDED', 'The model request exceeds its encoded body limit.');
@@ -104,6 +121,8 @@ function measureModelJson(value, { maxRequestBytes = LIMITS.maxRequestBytes, con
   }
   function visit(node, depth = 0) {
     if (node === null) { add(4); return; }
+    const image = imageWireInfo(node);
+    if (image) { imageCount += 1; imageBytes += image.imageBytes; imageEncodedBytes += image.encodedBytes; imageStringUnits += image.stringLength; add(2 + image.stringLength, 2 + image.stringLength); return; }
     if (typeof node === 'string') { string(node); return; }
     if (typeof node === 'boolean' || typeof node === 'number') { add(JSON.stringify(node).length); return; }
     requireValue(typeof node === 'object' && depth <= 512 && !active.has(node) && typeof node.toJSON !== 'function', 'MODEL_INPUT_INVALID', 'The model wire must contain ordinary bounded JSON.');
@@ -125,8 +144,9 @@ function measureModelJson(value, { maxRequestBytes = LIMITS.maxRequestBytes, con
     active.delete(node);
   }
   visit(value);
-  const approxInputTokens = Math.ceil(jsonCodeUnits / 4);
+  const approxInputTokens = Math.ceil((jsonCodeUnits - imageStringUnits) / 4) + imageCount * 8192;
+  if (imageCount) requireValue(imageCount <= 4 && imageBytes <= 2 * 1024 * 1024, 'ATTACHMENT_IMAGE_LIMIT', 'The model image selection exceeds its limit.');
   if (contextLimit !== undefined) requireValue(approxInputTokens + maxOutputTokens <= contextLimit, 'MODEL_CONTEXT_LIMIT', 'The request and reserved output exceed the accepted operation context window.');
-  return Object.freeze({ requestBytes, jsonCodeUnits, approxInputTokens });
+  return Object.freeze({ requestBytes, jsonCodeUnits, approxInputTokens, ...(imageCount ? { imageCount, imageEncodedBytes, imageContextReserve: imageCount * 8192, imageStringUnits } : {}) });
 }
 module.exports = { createModelOperationBudget, isModelOperationBudget, assertModelOperationBudget, modelOperationContextLimit, checkModelOperationBudget, reserveModelOperationWire, notifyModelOperationDispatch, measureModelJson };

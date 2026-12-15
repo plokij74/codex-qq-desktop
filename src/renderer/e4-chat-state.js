@@ -84,7 +84,7 @@
 
   function safeAttachmentRef(raw) {
     const own = key => Object.getOwnPropertyDescriptor(raw || {}, key)?.value;
-    if (own('refVersion') !== 1) {
+    if (![1, 2].includes(own('refVersion'))) {
       const ref = {};
       for (const key of ['attachmentId', 'name', 'mimeType']) {
         const value = boundedString(own(key), key === 'name' ? 255 : 160);
@@ -103,6 +103,20 @@
     const number = (value, max) => Number.isFinite(value) && value >= 0 ? Math.min(max, Math.floor(value)) : 0;
     const budget = own('budget') || {};
     const counter = (key, max = 2097152) => number(Object.getOwnPropertyDescriptor(budget, key)?.value, max);
+    if (own('refVersion') === 2) {
+      const rawImage = own('image') || {};
+      const dimension = (key, max) => {
+        const value = Object.getOwnPropertyDescriptor(rawImage, key)?.value;
+        return Number.isSafeInteger(value) && value > 0 && value <= max ? value : 0;
+      };
+      const image = { width: dimension('width', 4096), height: dimension('height', 4096), normalizedByteLength: dimension('normalizedByteLength', 2097152) };
+      const imageValid = valid && own('mediaKind') === 'image' && mime === 'image/png'
+        && image.width > 0 && image.height > 0 && image.width * image.height <= 4194304 && image.normalizedByteLength > 0;
+      return { type: 'attachment_ref', refVersion: 2, attachmentId: id, name, mediaKind: 'image', mimeType: mime,
+        size: number(own('size'), 2097152), source, status: imageValid ? status : 'unsupported',
+        storageMode: imageValid && ['encrypted', 'memory'].includes(own('storageMode')) ? own('storageMode') : 'unavailable',
+        image, budget: { kind: 'image', imageCount: 1 } };
+    }
     return { refVersion: 1, attachmentId: id, name, mimeType: mime, size: number(own('size'), 2097152), source, status,
       storageMode: valid && ['encrypted', 'memory', 'unavailable'].includes(own('storageMode')) ? own('storageMode') : 'unavailable',
       budget: { extractedChars: counter('extractedChars'), selectedChars: counter('selectedChars', 65536), selectedBytes: counter('selectedBytes'), estimatedTokens: counter('estimatedTokens'), truncated: Object.getOwnPropertyDescriptor(budget, 'truncated')?.value === true } };
@@ -190,7 +204,7 @@
       }
     }
     const state = createState(data);
-    const expireMemoryRef = ref => ref?.refVersion === 1 && ref.storageMode === 'memory'
+    const expireMemoryRef = ref => [1, 2].includes(ref?.refVersion) && ref.storageMode === 'memory'
       ? { ...safeAttachmentRef(ref), ...(ref.type === 'attachment_ref' ? { type: 'attachment_ref' } : {}), status: 'expired', storageMode: 'unavailable' } : ref;
     for (const draft of Object.values(state.draftsBySession)) draft.attachmentRefs = draft.attachmentRefs.map(expireMemoryRef);
     for (const session of state.sessions) session.messages = session.messages.map(message => {

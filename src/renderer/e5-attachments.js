@@ -19,6 +19,20 @@
     if (SOURCES.has(raw.source)) result.source = raw.source;
     if (MODES.has(raw.storageMode)) result.storageMode = raw.storageMode;
     result.status = STATUSES.has(raw.status) ? raw.status : 'legacy_unavailable';
+    if (raw.refVersion === 2 && raw.mediaKind === 'image') {
+      result.refVersion = 2; result.type = 'attachment_ref'; result.mediaKind = 'image';
+      result.storageMode = MODES.has(raw.storageMode) ? raw.storageMode : 'unavailable';
+      const bounded = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max ? value : 0;
+      result.image = { width: bounded(raw.image?.width, 4096), height: bounded(raw.image?.height, 4096),
+        normalizedByteLength: bounded(raw.image?.normalizedByteLength, 2097152) };
+      result.budget = { kind: 'image', imageCount: 1 };
+      result.size = bounded(raw.size, 2097152);
+      if (!/^att_[a-f0-9]{32}$/.test(result.attachmentId) || result.mimeType !== 'image/png' || !result.image.width || !result.image.height
+        || result.image.width * result.image.height > 4194304 || !result.image.normalizedByteLength || !result.size || !['user_upload', 'at_project_ref'].includes(raw.source)) {
+        result.status = 'unsupported'; result.storageMode = 'unavailable';
+      }
+      return result;
+    }
     if (result.mimeType.startsWith('image/') || raw.source === 'tool_output') result.status = 'unsupported';
     if (Number.isSafeInteger(raw.size) && raw.size >= 0) result.size = raw.size;
     const budget = raw.budget && typeof raw.budget === 'object' ? raw.budget : raw;
@@ -55,15 +69,29 @@
     const result = [];
     for (const value of Array.isArray(values) ? values : []) {
       const id = string(value?.attachmentId);
+      if (id && value.kind === 'image') { result.push({ attachmentId: id, kind: 'image' }); continue; }
       if (id && Number.isSafeInteger(value.prefixCodePoints) && value.prefixCodePoints >= 0 && value.prefixCodePoints <= 65536) {
         result.push({ attachmentId: id, prefixCodePoints: value.prefixCodePoints });
       }
     }
     return result;
   }
+  function imagePreviewPayload(result, ref) {
+    const bytes = result?.bytes;
+    if (result?.ok === false || result?.attachmentId !== ref?.attachmentId || result?.mimeType !== 'image/png'
+      || !ArrayBuffer.isView(bytes) || Object.prototype.toString.call(bytes) !== '[object Uint8Array]'
+      || bytes.byteLength < 8 || bytes.byteLength > 2097152 || bytes.byteLength !== ref?.image?.normalizedByteLength
+      || !Number.isSafeInteger(result.width) || !Number.isSafeInteger(result.height)
+      || result.width < 1 || result.height < 1 || result.width > 4096 || result.height > 4096 || result.width * result.height > 4194304
+      || result.width !== ref.image.width || result.height !== ref.image.height
+      || [137, 80, 78, 71, 13, 10, 26, 10].some((byte, index) => bytes[index] !== byte)) {
+      throw new Error('图片预览格式或范围无效；未发送');
+    }
+    return { attachmentId: result.attachmentId, mimeType: 'image/png', width: result.width, height: result.height, bytes };
+  }
   function freezeSnapshot(value) {
     if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
     Object.freeze(value); Object.values(value).forEach(freezeSnapshot); return value;
   }
-  return Object.freeze({ safeRef, publicRefs, pendingRef, statusLabel, attachmentIds, possibleProjectRef, selections, freezeSnapshot });
+  return Object.freeze({ safeRef, publicRefs, pendingRef, statusLabel, attachmentIds, possibleProjectRef, selections, imagePreviewPayload, freezeSnapshot });
 });

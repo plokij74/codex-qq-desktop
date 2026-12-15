@@ -73,9 +73,18 @@ describe('D11 renderer engineering center contract', () => {
 
   it('carries the sender-owned binding into approved plan execution', () => {
     const start = app.indexOf('async function approvePlanFromCard');
-    const section = app.slice(start, app.indexOf('async function renderVerifyStrip', start));
-    assert.match(section, /projectBindingId/);
-    assert.match(section, /approvePlan\(\{[\s\S]*projectBindingId/);
+    const end = app.indexOf('function setPersistedPlanStatus', start);
+    assert.ok(start >= 0 && end > start);
+    const section = app.slice(start, end);
+    assert.match(section, /const projectBindingId = project\?\.path \? await bindWorktreeProject\(project\) : ''/);
+    assert.match(section, /if \(project\?\.path && !projectBindingId\) return rejectChatEntry\(entry, 'PROJECT_BINDING_STALE'/);
+    assert.match(section, /outbox = Object\.freeze\(\{ \.\.\.outbox, projectBindingId \}\); entry\.outbox = outbox/);
+    const snapshot = section.slice(section.indexOf('const snapshot ='), section.indexOf('const payload ='));
+    assert.match(snapshot, /sessionId, planId/);
+    assert.match(snapshot, /clientRequestId: outbox\.clientRequestId/);
+    assert.match(snapshot, /projectBindingId, draftRevision: outbox\.draftRevision/);
+    assert.match(section, /const payload = await prepareAttachmentRequest\(entry, snapshot, 'approvePlan'\);\s*const res = await window\.codex\.approvePlan\(payload\)/);
+    assert.equal(section.split('window.codex.approvePlan(').length - 1, 1);
   });
 
   it('exposes a grant revoke action wired to the narrow revoke IPC', () => {

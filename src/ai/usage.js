@@ -4,9 +4,16 @@ const {
   approxTokensFromText,
   approxTokensFromMessages,
 } = require('./session-compact');
+const {
+  COST_STATUSES,
+  DEFAULT_PRICING_VERSION,
+  resolveVersionedPricing,
+  computeDetailedCost,
+} = require('./usage-pricing');
 
 const USAGE_SOURCES = new Set(['actual', 'estimated', 'unavailable']);
 const LEGACY_PROVIDER_ID = 'provider_legacy_openai';
+const VALID_GROUPS = new Set(['day', 'model', 'kind', 'session', 'project', 'task', 'subagent', 'workflow', 'provider']);
 function nullableNumber(value) {
   if (typeof value === 'string' && value.trim() === '') return null;
   if (typeof value !== 'number' && typeof value !== 'string') return null;
@@ -18,14 +25,26 @@ function nullableTokens(value) {
   return number !== null && number <= Number.MAX_SAFE_INTEGER ? Math.floor(number) : null;
 }
 
+function normalizeImageUsage(raw) {
+  const imageCount = nullableTokens(raw?.imageCount);
+  if (!imageCount || imageCount > 4) return {};
+  return {
+    imageCount, imageEncodedBytes: nullableTokens(raw.imageEncodedBytes),
+    imageContextReserve: imageCount * 8192,
+    imageInputTokens: raw.imageUsageSource === 'actual' ? nullableTokens(raw.imageInputTokens) : null,
+    imageUsageSource: raw.imageUsageSource === 'actual' && nullableTokens(raw.imageInputTokens) !== null ? 'actual' : 'unavailable',
+  };
+}
+
 /** Sanitize an already normalized physical-attempt usage; never add cache twice. */
 function normalizeModelUsage(raw) {
   const source = raw && USAGE_SOURCES.has(raw.source) ? raw.source : 'unavailable';
-  const count = (name) => source === 'unavailable' ? null : nullableTokens(raw?.[name]);
+  const image = normalizeImageUsage(raw);
+  const count = (name) => source === 'unavailable' && !image.imageCount ? null : nullableTokens(raw?.[name]);
   return {
     inputTokens: count('inputTokens'), outputTokens: count('outputTokens'),
     cachedInputTokens: count('cachedInputTokens'), cacheCreationInputTokens: count('cacheCreationInputTokens'),
-    source,
+    source, ...image,
   };
 }
 
@@ -68,73 +87,19 @@ function estimateUsage(messages, content) {
 
 /** Profile exact > provider/prefix > legacy-only unscoped prefix. No provider guessing. */
 function resolvePricing(model, pricingList, scope) {
-  const modelName = String(model || '');
-  if (!modelName || !Array.isArray(pricingList)) return null;
-  const scoped = scope && typeof scope === 'object';
-  let best = null;
-  let bestRank = -1;
-  let bestPrefixLength = -1;
-  for (const row of pricingList) {
-    if (!row || typeof row !== 'object') continue;
-    const validScopeId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
-    if (row.providerId != null && row.providerId !== '' && !validScopeId(row.providerId)
-      || row.modelProfileId != null && row.modelProfileId !== '' && !validScopeId(row.modelProfileId)) continue;
-    const providerId = row.providerId || null;
-    const profileId = row.modelProfileId || null;
-    if (!scoped && (providerId || profileId)) continue;
-    const prefix = String(row.modelPrefix || '');
-    let rank;
-    if (profileId) {
-      if (profileId !== scope?.modelProfileId || providerId && providerId !== scope?.providerId) continue;
-      rank = 2;
-    } else {
-      if (!prefix || !modelName.startsWith(prefix)) continue;
-      if (providerId) {
-        if (providerId !== scope?.providerId) continue;
-        rank = 1;
-      } else {
-        if (scoped && scope.providerId !== LEGACY_PROVIDER_ID) continue;
-        rank = 0;
-      }
-    }
-    if (rank > bestRank || rank === bestRank && rank !== 2 && prefix.length > bestPrefixLength) {
-      best = row; bestRank = rank; bestPrefixLength = prefix.length;
-    }
-  }
-  return best;
+  const matched = resolveVersionedPricing(model, pricingList, scope);
+  return matched ? matched.rule : null;
 }
 
 /** Modern inclusive counters are split only with explicit cache prices. */
 function computeCost(usage, pricing, options = {}) {
   if (!usage || !pricing) return null;
   if (!Object.hasOwn(usage, 'source')) {
-    // Historical callers deliberately retain their original pricing semantics.
     return ((Number(usage.inputTokens) || 0) / 1e6) * (Number(pricing.inputPerM) || 0)
       + ((Number(usage.outputTokens) || 0) / 1e6) * (Number(pricing.outputPerM) || 0);
   }
   const normalized = normalizeModelUsage(usage);
-  const input = normalized.inputTokens;
-  const output = normalized.outputTokens;
-  const inputRate = nullableNumber(pricing.inputPerM);
-  const outputRate = nullableNumber(pricing.outputPerM);
-  if (normalized.source === 'unavailable' || input === null || output === null || inputRate === null || outputRate === null) return null;
-  const cachedRate = nullableNumber(pricing.cachedInputPerM);
-  const creationRate = nullableNumber(pricing.cacheCreationInputPerM);
-  const cached = normalized.cachedInputTokens;
-  const creation = normalized.cacheCreationInputTokens;
-  if (cached !== null && cached > input || creation !== null && creation > input) return null;
-  if (cached !== null && creation !== null && cached + creation > input) return null;
-  if (creation > 0 && creationRate === null) return null;
-  if (creation === null && input > 0 && (options.protocol === 'anthropic-messages'
-    || Object.hasOwn(pricing, 'cacheCreationInputPerM') && creationRate !== inputRate)) return null;
-  if (cached === null && input > 0 && Object.hasOwn(pricing, 'cachedInputPerM') && cachedRate !== inputRate) return null;
-  if (cached > 0 && Object.hasOwn(pricing, 'cachedInputPerM') && cachedRate === null) return null;
-  const readCount = cached || 0;
-  const creationCount = creation || 0;
-  const regularCount = input - readCount - creationCount;
-  const cost = (regularCount * inputRate + readCount * (cachedRate ?? inputRate)
-    + creationCount * (creationRate ?? inputRate) + output * outputRate) / 1e6;
-  return Number.isFinite(cost) && cost >= 0 ? cost : null;
+  return computeDetailedCost(normalized, pricing, options).cost;
 }
 
 function dayKey(ts) {
@@ -144,7 +109,14 @@ function dayKey(ts) {
 }
 function newAvailability() {
   return { actual: 0, estimated: 0, unavailable: 0, legacy: 0,
-    inputUnknown: 0, outputUnknown: 0, cachedUnknown: 0, cacheCreationUnknown: 0, costUnknown: 0, costEstimated: 0 };
+    inputUnknown: 0, outputUnknown: 0, cachedUnknown: 0, cacheCreationUnknown: 0,
+    costExact: 0, costEstimated: 0, costIncomplete: 0, costUnknown: 0 };
+}
+function recordCostStatus(record) {
+  if (record && Object.values(COST_STATUSES).includes(record.costStatus)) return record.costStatus;
+  if (nullableNumber(record?.cost) === null) return COST_STATUSES.UNKNOWN;
+  if (record?.costEstimated === true || record?.est === true) return COST_STATUSES.ESTIMATED;
+  return COST_STATUSES.EXACT;
 }
 function addAvailability(target, record, modern) {
   target[modern ? record.source : 'legacy'] += 1;
@@ -154,17 +126,67 @@ function addAvailability(target, record, modern) {
     if (nullableNumber(record.cached) === null) target.cachedUnknown += 1;
     if (nullableNumber(record.cacheCreationInputTokens) === null) target.cacheCreationUnknown += 1;
   }
-  if (nullableNumber(record.cost) === null) target.costUnknown += 1;
-  else if (record.costEstimated === true) target.costEstimated += 1;
+  const status = recordCostStatus(record);
+  if (status === COST_STATUSES.UNKNOWN) target.costUnknown += 1;
+  else if (status === COST_STATUSES.INCOMPLETE) target.costIncomplete += 1;
+  else if (status === COST_STATUSES.ESTIMATED) target.costEstimated += 1;
+  else target.costExact += 1;
 }
 
-/** Keep historical totals while separately reporting modern unknown availability. */
+function groupKeyFor(record, groupBy, scopedModel) {
+  if (groupBy === 'day') return dayKey(record.ts);
+  if (scopedModel) return JSON.stringify([record.providerId || null, record.modelProfileId || null, record.model || '?']);
+  if (groupBy === 'project') return String(record.projectId || record.projectKey || 'unscoped');
+  if (groupBy === 'task') return String(record.taskId || 'unscoped');
+  if (groupBy === 'subagent') return String(record.subagentId || 'main');
+  if (groupBy === 'workflow') return String(record.workflowRunRef || 'none');
+  if (groupBy === 'provider') return String(record.providerId || 'legacy');
+  return String(record[groupBy] ?? '?');
+}
+
+function addCurrencyBucket(map, cur, cost, status) {
+  const key = typeof cur === 'string' && cur.trim() ? cur.trim() : '$';
+  if (!map[key]) {
+    map[key] = { cost: 0, exactCost: 0, estimatedCost: 0, incompleteCost: 0, count: 0, unknownCostCount: 0 };
+  }
+  const bucket = map[key];
+  bucket.count += 1;
+  if (cost === null || status === COST_STATUSES.UNKNOWN) {
+    bucket.unknownCostCount += 1;
+    return;
+  }
+  bucket.cost += cost;
+  if (status === COST_STATUSES.EXACT) bucket.exactCost += cost;
+  else if (status === COST_STATUSES.INCOMPLETE) bucket.incompleteCost += cost;
+  else bucket.estimatedCost += cost;
+}
+
+/** Keep historical totals while separately reporting modern unknown availability, multi-currency buckets, cache & retry stats. */
 function aggregate(records, opts = {}) {
-  const validGroups = new Set(['day', 'model', 'kind', 'session']);
-  const groupBy = validGroups.has(opts.groupBy) ? opts.groupBy : 'model';
+  const groupBy = VALID_GROUPS.has(opts.groupBy) ? opts.groupBy : 'model';
   const totals = { in: 0, out: 0, cost: 0, estimatedShare: 0 };
   const groups = new Map();
   const availability = newAvailability();
+  const byCurrency = {};
+  const cacheStats = {
+    regularInputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationInputTokens: 0,
+    totalMeasuredInputTokens: 0,
+    hitRate: 0,
+    creationRate: 0,
+  };
+  const retryStats = {
+    totalAttempts: 0,
+    retryAttempts: 0,
+    failedAttempts: 0,
+    cancelledAttempts: 0,
+    fallbackAttempts: 0,
+    retryTokens: 0,
+    retryCostByCurrency: {},
+    failedTokens: 0,
+    failedCostByCurrency: {},
+  };
   const seenAttempts = new Set();
   let estimatedTokens = 0;
   let hasModern = false;
@@ -178,15 +200,48 @@ function aggregate(records, opts = {}) {
     hasModern ||= modern;
     const input = nullableNumber(record.in) ?? 0;
     const output = nullableNumber(record.out) ?? 0;
-    const cost = typeof record.cost === 'number' && Number.isFinite(record.cost) && record.cost >= 0 ? record.cost : 0;
+    const rawCost = typeof record.cost === 'number' && Number.isFinite(record.cost) && record.cost >= 0 ? record.cost : null;
+    const cost = rawCost ?? 0;
+    const status = recordCostStatus(record);
+    const cur = typeof record.cur === 'string' && record.cur.trim() ? record.cur.trim() : '$';
     const estimated = modern ? record.source === 'estimated' : record.est === true;
     totals.in += input; totals.out += output; totals.cost += cost;
     if (estimated) estimatedTokens += input + output;
     addAvailability(availability, record, modern);
+    addCurrencyBucket(byCurrency, cur, rawCost, status);
+
+    // Cache stats (only count records with known non-negative input & cached counters)
+    const rawIn = nullableNumber(record.in);
+    const rawCached = nullableNumber(record.cached);
+    const rawCreation = nullableNumber(record.cacheCreationInputTokens) ?? 0;
+    if (rawIn !== null && rawCached !== null && rawCached + rawCreation <= rawIn) {
+      const reg = nullableNumber(record.regularInputTokens) ?? (rawIn - rawCached - rawCreation);
+      cacheStats.regularInputTokens += reg;
+      cacheStats.cachedInputTokens += rawCached;
+      cacheStats.cacheCreationInputTokens += rawCreation;
+      cacheStats.totalMeasuredInputTokens += rawIn;
+    }
+
+    // Retry / failure / fallback stats
+    retryStats.totalAttempts += 1;
+    const isRetry = Boolean(record.retryOfAttemptId) || (Number.isSafeInteger(record.attemptIndex) && record.attemptIndex > 1);
+    const isFallback = Boolean(record.fallbackFrom);
+    if (isRetry) {
+      retryStats.retryAttempts += 1;
+      retryStats.retryTokens += input + output;
+      if (rawCost !== null) retryStats.retryCostByCurrency[cur] = (retryStats.retryCostByCurrency[cur] || 0) + rawCost;
+    }
+    if (isFallback) retryStats.fallbackAttempts += 1;
+    if (record.status === 'failed') {
+      retryStats.failedAttempts += 1;
+      retryStats.failedTokens += input + output;
+      if (rawCost !== null) retryStats.failedCostByCurrency[cur] = (retryStats.failedCostByCurrency[cur] || 0) + rawCost;
+    } else if (record.status === 'cancelled') {
+      retryStats.cancelledAttempts += 1;
+    }
+
     const scopedModel = groupBy === 'model' && modern;
-    const key = groupBy === 'day' ? dayKey(record.ts) : scopedModel
-      ? JSON.stringify([record.providerId || null, record.modelProfileId || null, record.model || '?'])
-      : String(record[groupBy] ?? '?');
+    const key = groupKeyFor(record, groupBy, scopedModel);
     // Use a tagged map key so a historical model name can never collide with an encoded source.
     const mapKey = JSON.stringify([scopedModel ? 'profile' : 'legacy', key]);
     let entry = groups.get(mapKey);
@@ -198,19 +253,43 @@ function aggregate(records, opts = {}) {
           if (typeof record[name] === 'string') group[name] = record[name];
         }
       }
-      entry = { group, availability: newAvailability() };
+      entry = { group, availability: newAvailability(), byCurrency: {} };
       groups.set(mapKey, entry);
     }
     entry.group.in += input; entry.group.out += output; entry.group.cost += cost;
     entry.group.est += estimated ? 1 : 0; entry.group.count += 1;
     addAvailability(entry.availability, record, modern);
+    addCurrencyBucket(entry.byCurrency, cur, rawCost, status);
   }
   const totalTokens = totals.in + totals.out;
   totals.estimatedShare = totalTokens > 0 ? estimatedTokens / totalTokens : 0;
-  const result = { totals, groups: [...groups.values()].map((entry) => hasModern
-    ? { ...entry.group, availability: entry.availability } : entry.group).sort((a, b) => a.key.localeCompare(b.key)) };
+  if (cacheStats.totalMeasuredInputTokens > 0) {
+    cacheStats.hitRate = cacheStats.cachedInputTokens / cacheStats.totalMeasuredInputTokens;
+    cacheStats.creationRate = cacheStats.cacheCreationInputTokens / cacheStats.totalMeasuredInputTokens;
+  }
+  const result = {
+    totals,
+    groups: [...groups.values()].map((entry) => hasModern
+      ? { ...entry.group, availability: entry.availability, byCurrency: entry.byCurrency }
+      : entry.group).sort((a, b) => a.key.localeCompare(b.key)),
+    byCurrency,
+    cacheStats,
+    retryStats,
+  };
   if (hasModern) result.availability = availability;
   return result;
 }
 
-module.exports = { normalizeUsage, normalizeModelUsage, estimateUsage, resolvePricing, computeCost, aggregate };
+module.exports = {
+  normalizeUsage,
+  normalizeModelUsage,
+  normalizeImageUsage,
+  estimateUsage,
+  resolvePricing,
+  resolveVersionedPricing,
+  computeCost,
+  computeDetailedCost,
+  COST_STATUSES,
+  DEFAULT_PRICING_VERSION,
+  aggregate,
+};
