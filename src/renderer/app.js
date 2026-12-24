@@ -48,6 +48,7 @@ let prReviewUi = null;
 let e9PtyUi = null;
 let e10TasksUi = null;
 let e11UsageBudgetUi = null;
+let e12SessionToolsUi = null;
 let prAuditUi = null;
 let prAuditRecheckUi = null;
 let prAuditTrackingUi = null;
@@ -1940,12 +1941,35 @@ function renderMessages() {
     } : null);
     const planHtml = planPart ? renderPlanCardHtml(planPart, session?.id) : '';
     const trajHtml = renderTrajectoryHtml(msg.trajectory);
-    return '<div class="msg '+roleClass+errClass+compactClass+'"><div class="bubble"><div class="msg-meta">'+escapeHtml(who)+'</div>'+attHtml+strip+renderMarkdownLite(msg.content)+planHtml+trajHtml+'</div></div>';
+    const msgIdAttr = msg.id ? ` data-msg-id="${escapeHtml(msg.id)}"` : '';
+    const canBranch = session && session.identityType !== 'demo-contact' && msg.id && !msg.compact;
+    const branchBtn = canBranch
+      ? `<button type="button" class="linkish e12-branch-btn" data-branch-msg="${escapeHtml(msg.id)}" title="从此消息创建新分支">分支</button>`
+      : '';
+    const archiveBtn = msg.compact && msg.compactArchiveId
+      ? `<button type="button" class="linkish e12-archive-btn" data-open-archive="${escapeHtml(msg.compactArchiveId)}" title="查看或恢复压缩前的原始消息">归档</button>`
+      : '';
+    const actionsHtml = (branchBtn || archiveBtn) ? `<div class="e12-msg-actions">${branchBtn}${archiveBtn}</div>` : '';
+    return '<div class="msg '+roleClass+errClass+compactClass+'"'+msgIdAttr+'><div class="bubble"><div class="msg-meta">'+escapeHtml(who)+'</div>'+attHtml+strip+renderMarkdownLite(msg.content)+planHtml+trajHtml+actionsHtml+'</div></div>';
   }).join('') + (showTyping ? '<div class="typing">'+escapeHtml(botName)+' 正在输入… <button type="button" class="linkish" id="inline-stop">停止</button></div>' : '') + renderInlineMcpTasks();
   renderWorktreeCards(list, session);
   bindFileChangesToggles(list);
   bindPlanCardActions(list);
   if (typeof bindAttachmentHistoryActions === 'function') bindAttachmentHistoryActions(list);
+  if (typeof list.querySelectorAll === 'function') {
+    list.querySelectorAll('[data-branch-msg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const msgId = btn.getAttribute('data-branch-msg');
+        if (msgId && session) e12SessionToolsUi?.branchFromMessage?.(session, msgId).catch((e) => toast(e?.message || String(e)));
+      });
+    });
+    list.querySelectorAll('[data-open-archive]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const aid = btn.getAttribute('data-open-archive');
+        if (session) e12SessionToolsUi?.openArchivePanel?.(session, aid).catch((e) => toast(e?.message || String(e)));
+      });
+    });
+  }
   if (liveRun && chatRun.el) {
     list.appendChild(chatRun.el);
   }
@@ -3311,7 +3335,7 @@ function renderLeftDynamic() {
   const root = document.getElementById('left-dynamic');
   const pinnedProjects = projects.filter((p) => p.pinned && matchQuery(p.name));
   const normalProjects = projects.filter((p) => !p.pinned && matchQuery(p.name));
-  const tasks = sessions.filter((s) => s.kind === 'task' && matchQuery(s.title)).sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
+  const tasks = sessions.filter((s) => (s.kind === 'task' || s.kind === 'assistant') && matchQuery(s.title)).sort((a, b) => (b.pinned - a.pinned) || (b.updatedAt - a.updatedAt));
   const friends = sessions.filter((s) => s.kind === 'friend' && matchQuery(s.title));
   const projItem = (p) => {
     const bound = p.path ? '🔗' : '📁';
@@ -3335,11 +3359,16 @@ function renderLeftDynamic() {
       const id = el.getAttribute('data-session');
       const s = sessions.find((x) => x.id === id); if (!s) return;
       const items = [];
+      if (s.identityType !== 'demo-contact') {
+        items.push({ label: '复制为新会话', onClick: () => { e12SessionToolsUi?.duplicateSession?.(s).catch((err) => toast(err?.message || String(err))); } });
+        items.push({ label: '查看压缩归档…', onClick: () => { e12SessionToolsUi?.openArchivePanel?.(s).catch((err) => toast(err?.message || String(err))); } });
+        items.push({ sep: true });
+      }
       if (s.kind === 'task') {
         items.push({ label: s.pinned ? '取消置顶' : '置顶任务', onClick: () => { s.pinned = !s.pinned; saveState(); renderLeftDynamic(); toast(s.pinned ? '已置顶任务' : '已取消置顶'); } });
         items.push({ sep: true });
         items.push({ label: '删除任务', danger: true, onClick: () => deleteSession(id) });
-      } else if (s.kind === 'friend') {
+      } else if (s.kind === 'friend' || s.kind === 'assistant') {
         items.push({ label: '删除会话', danger: true, onClick: () => deleteSession(id) });
       }
       showContextMenu(e.clientX, e.clientY, items);
@@ -3806,6 +3835,7 @@ function updateHeader() {
   const bindBtn = document.getElementById('btn-bind-project');
   if (bindBtn) { bindBtn.classList.toggle('hidden', !(s?.kind === 'project')); bindBtn.textContent = proj?.path ? '换目录' : '绑定目录'; }
   updateMemoryCandidateCount();
+  e12SessionToolsUi?.onSessionChanged?.(s);
 }
 async function updateStatusBar() {
   try {
@@ -5657,10 +5687,13 @@ function applyCompactResult(session, response, originProjectRef) {
   return merged;
 }
 
-/** Manual `/compact` and the 压缩 button. Refuses while a run is live. */
+/** Manual `/compact` and the 压缩 button. Queues safe runtime compact when a run is live for this session. */
 async function runCompactOnSession(session, { force } = {}) {
   if (!session) return false;
   if (sending || (chatRun && !chatRun.finalized)) {
+    if (chatRun && !chatRun.finalized && chatRun.sessionId === session.id && e12SessionToolsUi?.queueRuntimeCompact) {
+      return e12SessionToolsUi.queueRuntimeCompact(session);
+    }
     toast('请先停止生成，再压缩会话');
     return false;
   }
@@ -7207,7 +7240,7 @@ function boot() {
   const ciWatchClock = setInterval(() => ciWatchUi?.tick(), 1000);
   window.addEventListener('beforeunload', () => {
     if (window.E5Attachments) for (const session of sessions) forgetAttachmentSession(session.id);
-    clearInterval(ciWatchClock); ciWatchUi?.close(); prReviewUi?.close(); prAuditUi?.close(); prAuditRecheckUi?.close(); prAuditTrackingUi?.close(); e9PtyUi?.destroy?.(); e10TasksUi?.destroy?.(); e11UsageBudgetUi?.destroy?.(); pullRequestDrafts.clear(); pullRequestForm = null;
+    clearInterval(ciWatchClock); ciWatchUi?.close(); prReviewUi?.close(); prAuditUi?.close(); prAuditRecheckUi?.close(); prAuditTrackingUi?.close(); e9PtyUi?.destroy?.(); e10TasksUi?.destroy?.(); e11UsageBudgetUi?.destroy?.(); e12SessionToolsUi?.destroy?.(); pullRequestDrafts.clear(); pullRequestForm = null;
   }, { once: true });
   renderEmojiPanel();
   bindEvents();
@@ -7232,6 +7265,53 @@ function boot() {
   e11UsageBudgetUi = window.E11UsageBudgetUi?.create?.({
     document,
     api: window.codex,
+    toast,
+  }) || null;
+  e12SessionToolsUi = window.E12SessionToolsUi?.create?.({
+    document,
+    api: window.codex,
+    getSessions: () => sessions,
+    getActiveSession: () => activeSession(),
+    getProject: (s) => sessionProject(s),
+    getCurrentBindingFingerprint: (s) => {
+      const p = sessionProject(s);
+      const eff = getEffectiveModelForSession(s);
+      return `${p?.path || ''}|${eff?.providerId || ''}|${eff?.model || ''}`;
+    },
+    switchSession: (id) => { switchSession(id); setView('chat'); },
+    upsertImportedSession: (imported, replacedId) => {
+      if (replacedId) {
+        const idx = sessions.findIndex((x) => x.id === replacedId);
+        if (idx >= 0) sessions.splice(idx, 1, imported);
+        else sessions.unshift(imported);
+      } else {
+        sessions.unshift(imported);
+      }
+      ensureDraftSlot(imported);
+      saveState();
+      renderLeftDynamic();
+    },
+    addBranchedSession: (branched) => {
+      sessions.unshift(branched);
+      ensureDraftSlot(branched);
+      saveState();
+      renderLeftDynamic();
+    },
+    replaceSessionMessages: (sessionId, newMessages) => {
+      const target = sessions.find((x) => x.id === sessionId);
+      if (!target) return;
+      target.messages = newMessages;
+      target.updatedAt = Date.now();
+      saveState();
+      if (sessionId === activeSessionId) renderMessages();
+    },
+    fillComposer: (text) => {
+      const input = document.getElementById('chat-input');
+      if (!input) return;
+      input.value = text;
+      input.focus();
+    },
+    isSessionRunning: (sessionId) => sessionHasForegroundWork(sessionId),
     toast,
   }) || null;
   bindAtComplete();

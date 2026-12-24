@@ -56,6 +56,12 @@ const DEFAULT_SETTINGS = {
   compactKeepMessages: 24, // clamp 6..80
   compactMaxMessages: 40, // clamp 20..200
   compactMaxApproxTokens: 24000, // clamp 4000..200000; heuristic len/4
+  // Phase E12 runtime compact & compact archives
+  runtimeAutoCompact: false,
+  runtimeCompactThresholdRatio: 0.8, // clamp 0.5..0.95
+  runtimeCompactKeepGroups: 4, // clamp 2..12
+  compactArchiveMaxPerSession: 20, // clamp 5..100
+  compactArchiveMaxBytes: 16 * 1024 * 1024, // clamp 2MiB..128MiB
   // Phase D.2 long-term memory
   memoryEnabled: true,
   memoryMaxEntries: 200, // clamp 20..2000
@@ -112,12 +118,18 @@ function clampInt(v, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
-/** Phase D.1: normalize compact settings in place; shared by load/save and main. */
+/** Phase D.1 & E12: normalize compact settings in place; shared by load/save and main. */
 function clampCompactSettings(s) {
   s.autoCompact = s.autoCompact === true;
   s.compactKeepMessages = clampInt(s.compactKeepMessages, 6, 80, 24);
   s.compactMaxMessages = clampInt(s.compactMaxMessages, 20, 200, 40);
   s.compactMaxApproxTokens = clampInt(s.compactMaxApproxTokens, 4000, 200000, 24000);
+  // Phase E12 runtime compact & archive limits
+  s.runtimeAutoCompact = s.runtimeAutoCompact === true;
+  s.runtimeCompactThresholdRatio = clampFloat(s.runtimeCompactThresholdRatio, 0.5, 0.95, 0.8);
+  s.runtimeCompactKeepGroups = clampInt(s.runtimeCompactKeepGroups, 2, 12, 4);
+  s.compactArchiveMaxPerSession = clampInt(s.compactArchiveMaxPerSession, 5, 100, 20);
+  s.compactArchiveMaxBytes = clampInt(s.compactArchiveMaxBytes, 2 * 1024 * 1024, 128 * 1024 * 1024, 16 * 1024 * 1024);
   return s;
 }
 

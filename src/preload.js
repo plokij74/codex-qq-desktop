@@ -498,4 +498,26 @@ contextBridge.exposeInMainWorld('codex', {
   },
   getIsolationStatus: () => ipcRenderer.invoke('isolation:getStatus'),
   requestIsolationElevation: (payload = {}) => ipcRenderer.invoke('isolation:requestElevation', payload),
+  // Phase E12: Session Lifecycle frozen namespace (isolated session:event channel)
+  sessions: Object.freeze({
+    export: (payload = {}) => ipcRenderer.invoke('session:export', payload || {}),
+    importPreview: (payload = {}) => ipcRenderer.invoke('session:importPreview', payload || {}),
+    importCommit: (payload = {}) => ipcRenderer.invoke('session:importCommit', payload || {}),
+    duplicate: (payload = {}) => ipcRenderer.invoke('session:duplicate', payload || {}),
+    branch: (payload = {}) => ipcRenderer.invoke('session:branch', payload || {}),
+    search: (payload = {}) => ipcRenderer.invoke('session:search', payload || {}),
+    listCompactArchives: (payload = {}) => ipcRenderer.invoke('session:compactArchive:list', payload || {}),
+    getCompactArchive: (payload = {}) => ipcRenderer.invoke('session:compactArchive:get', payload || {}),
+    restoreCompactArchive: (payload = {}) => ipcRenderer.invoke('session:compactArchive:restore', payload || {}),
+    requestRuntimeCompact: (payload = {}) => ipcRenderer.invoke('session:requestRuntimeCompact', payload || {}),
+    listCheckpoints: () => ipcRenderer.invoke('session:checkpoint:list'),
+    reconcileCheckpoint: (payload = {}) => ipcRenderer.invoke('session:checkpoint:reconcile', payload || {}),
+    resumeCheckpoint: (payload = {}) => ipcRenderer.invoke('session:checkpoint:resume', payload || {}),
+    dismissCheckpoint: (payload = {}) => ipcRenderer.invoke('session:checkpoint:dismiss', payload || {}),
+    onEvent: (cb) => {
+      const listener = (_e, data) => cb(data);
+      ipcRenderer.on('session:event', listener);
+      return () => ipcRenderer.removeListener('session:event', listener);
+    },
+  }),
 });

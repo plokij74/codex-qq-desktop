@@ -1826,6 +1826,8 @@ async function runAgentLoop({
   modelBinding,
   automaticProjectContext = true,
   runBudget: runBudgetOpt,
+  runtimeCompactController = null,
+  onCheckpoint = null,
 }) {
   modelBinding = modelBinding ?? extensionsOpt?.modelBinding;
   if (modelBinding != null) {
@@ -1986,8 +1988,43 @@ async function runAgentLoop({
       let streamFailedOnce = false;
       let streamOptionsFailedOnce = false;
 
+      const effectiveRuntimeCompact = runtimeCompactController || extensions.runtimeCompactController || null;
+      const effectiveOnCheckpoint = typeof onCheckpoint === 'function'
+        ? onCheckpoint
+        : (typeof extensions.onCheckpoint === 'function' ? extensions.onCheckpoint : null);
+
       for (let turn = 1; unlimited || turn <= maxTurns; turn++) {
       assertNotAborted(signal);
+      if (effectiveOnCheckpoint) {
+        try { effectiveOnCheckpoint({ phase: 'turn_start', turn, status: 'running', pendingTool: null }); } catch { /* ignore */ }
+      }
+      // Phase E12: safe consistency-boundary runtime compact (auto threshold or queued manual request)
+      if (turn > 1 && effectiveRuntimeCompact && typeof effectiveRuntimeCompact.maybeCompact === 'function') {
+        const compacted = await effectiveRuntimeCompact.maybeCompact({
+          working,
+          settings,
+          modelBinding,
+          chatFn: chat,
+          signal,
+          runBudget,
+          turn,
+          agentLog,
+          fileChanges,
+        });
+        if (compacted?.compacted && Array.isArray(compacted.working)) {
+          working.splice(0, working.length, ...compacted.working);
+          onEvent?.({
+            type: 'runtime-compacted',
+            turn,
+            mode: compacted.mode,
+            archiveId: compacted.archiveId || null,
+            compactedCount: compacted.compactedCount || 0,
+            approxTokensBefore: compacted.approxTokensBefore,
+            approxTokensAfter: compacted.approxTokensAfter,
+            preservedState: compacted.preservedState || null,
+          });
+        }
+      }
       if (runBudget) {
         await runBudget.checkPreflightOrWait({ stepDelta: 1 });
         runBudget.recordStep(1);
@@ -2265,7 +2302,26 @@ async function runAgentLoop({
               if (!authAllowed) {
                 resultStr = JSON.stringify({ ok: false, error: authReason || '未授权' });
                 hookFlags.deniedByGate = true;
-              } else if (hooksRunner) {
+              } else {
+                const isHighRiskTool = MUTATING_TOOLS.has(name) || name === 'run_terminal' || String(name).startsWith('git_');
+                if (effectiveOnCheckpoint && isHighRiskTool) {
+                  try {
+                    effectiveOnCheckpoint({
+                      phase: 'tool_before_execute',
+                      turn,
+                      status: 'running',
+                      pendingTool: {
+                        tool: name,
+                        phase: 'before_execute',
+                        targetPath: effectiveRelPath || '',
+                        argsSummary: summary,
+                        highRisk: true,
+                        recordedAt: Date.now(),
+                      },
+                    });
+                  } catch { /* ignore */ }
+                }
+                if (hooksRunner) {
                 /**
                  * Mid-chain Gate₂ (design §5.4): after each Pre allow that rewrites
                  * args, re-preview mutating tools and re-authorize before the next Pre.
@@ -2402,14 +2458,32 @@ async function runAgentLoop({
               } else {
                 await validateMutationPath(relPath);
                 assertNotAborted(signal);
-                resultStr = await registry.execute(name, args, {
-                  ...runCtx,
-                  project,
-                  settings,
-                  signal,
-                  gate: effectiveGate,
-                  onEvent,
-                });
+                  resultStr = await registry.execute(name, args, {
+                    ...runCtx,
+                    project,
+                    settings,
+                    signal,
+                    gate: effectiveGate,
+                    onEvent,
+                  });
+                }
+              }
+              if (effectiveOnCheckpoint && (MUTATING_TOOLS.has(name) || name === 'run_terminal' || String(name).startsWith('git_'))) {
+                try {
+                  effectiveOnCheckpoint({
+                    phase: 'tool_after_execute',
+                    turn,
+                    status: 'running',
+                    pendingTool: {
+                      tool: name,
+                      phase: 'after_execute',
+                      targetPath: effectiveRelPath || '',
+                      argsSummary: summary,
+                      highRisk: true,
+                      recordedAt: Date.now(),
+                    },
+                  });
+                } catch { /* ignore */ }
               }
             }
 

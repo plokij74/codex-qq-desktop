@@ -229,6 +229,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 
 ## E12：会话导入、分支、全文检索与运行中压缩
 
+设计规格见 [E12 spec](<../specs/2026-12-18-phase-e12-session-import-branch-search-runtime-compact-design.md>)。实施计划见 [E12 plan](<2026-12-18-phase-e12-session-import-branch-search-runtime-compact.md>)。当前仅完成设计规格与实施计划定稿，尚未开始代码实施或验证，E12 保持未完成。
+
 前置：E2、E5、E6、E10、E11。
 
 - 在已有 Markdown/JSON 导出基础上加入版本化 JSON 导入、校验、预览、去重/冲突处理和附件包导入导出；不执行导入内容，不恢复旧权限或外部资源能力。

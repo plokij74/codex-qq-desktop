@@ -455,6 +455,11 @@ function createMessageV2(roleOrOpts = {}, contentOrParts = null, extraOpts = {})
     compact: Boolean(opts.compact),
     compactAt: typeof opts.compactAt === 'number' ? opts.compactAt : (opts.compact ? Date.now() : undefined),
     compactedCount: typeof opts.compactedCount === 'number' ? opts.compactedCount : 0,
+    compactArchiveId: typeof opts.compactArchiveId === 'string' && opts.compactArchiveId ? opts.compactArchiveId : undefined,
+    compactMode: ['manual', 'auto_pre_send', 'runtime_auto', 'runtime_manual'].includes(opts.compactMode) ? opts.compactMode : undefined,
+    preservedState: opts.preservedState && typeof opts.preservedState === 'object' && !Array.isArray(opts.preservedState)
+      ? stripSecrets(opts.preservedState)
+      : undefined,
     // Legacy compatibility fields
     tool: opts.tool ? String(opts.tool) : undefined,
     toolSummary: opts.toolSummary ? String(opts.toolSummary) : undefined,
@@ -601,6 +606,9 @@ function projectToUiModel(msg) {
     compact: normalized.compact,
     compactAt: normalized.compactAt,
     compactedCount: normalized.compactedCount,
+    compactArchiveId: normalized.compactArchiveId,
+    compactMode: normalized.compactMode,
+    preservedState: normalized.preservedState,
     modelSource: normalizeModelSource(normalized.modelSource),
     isUser: normalized.role === 'user',
     isAssistant: normalized.role === 'assistant',
@@ -678,6 +686,9 @@ function projectToStorageJson(msg) {
     compact: normalized.compact,
     compactAt: normalized.compactAt,
     compactedCount: normalized.compactedCount,
+    ...(normalized.compactArchiveId ? { compactArchiveId: normalized.compactArchiveId } : {}),
+    ...(normalized.compactMode ? { compactMode: normalized.compactMode } : {}),
+    ...(normalized.preservedState ? { preservedState: stripSecrets(normalized.preservedState) } : {}),
     tool: normalized.tool,
     toolSummary: normalized.toolSummary,
     planId: normalized.planId,

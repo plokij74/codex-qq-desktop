@@ -138,19 +138,116 @@ function serializeOlderTranscript(older, opts = {}) {
   return require('./secret-manager').redactSecrets(text);
 }
 
+/**
+ * Deterministically extract structured preserved state from older messages so
+ * compacting never silently drops active plans, rejected approvals, edited files,
+ * attachment manifests, open background tasks, or explicit user constraints.
+ */
+function extractPreservedState(older, extra = {}) {
+  const { redactSecrets } = require('./secret-manager');
+  const { stripSecrets } = require('./session-export');
+  const list = Array.isArray(older) ? older : [];
+  let activePlan = null;
+  const rejectedApprovals = [];
+  const editedFilesSet = new Set();
+  const openTasks = [];
+  const constraints = [];
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const norm = projectToStorageJson(raw);
+    const parts = Array.isArray(norm.parts) ? norm.parts : [];
+
+    for (const p of parts) {
+      if (p && p.type === PART_TYPES.PLAN) {
+        activePlan = {
+          planId: p.planId || norm.planId || null,
+          title: redactSecrets(String(p.title || norm.planTitle || '实施计划')).slice(0, 120),
+          status: p.status || norm.planStatus || 'proposed',
+          stepsCount: Array.isArray(p.steps) ? p.steps.length : 0,
+        };
+      }
+    }
+    if (!activePlan && norm.planId) {
+      activePlan = {
+        planId: norm.planId,
+        title: redactSecrets(String(norm.planTitle || '实施计划')).slice(0, 120),
+        status: norm.planStatus || 'proposed',
+        stepsCount: Array.isArray(norm.planSteps) ? norm.planSteps.length : 0,
+      };
+    }
+
+    if (Array.isArray(norm.fileChanges)) {
+      for (const fc of norm.fileChanges) {
+        if (fc && fc.path) editedFilesSet.add(String(fc.path));
+      }
+    }
+
+    if (Array.isArray(norm.trajectory)) {
+      for (const t of norm.trajectory) {
+        if (!t || typeof t !== 'object') continue;
+        if (t.path) editedFilesSet.add(String(t.path));
+        if (t.status === 'rejected' || t.status === 'denied') {
+          rejectedApprovals.push({
+            tool: String(t.tool || t.kind || 'unknown'),
+            reason: redactSecrets(String(t.result || t.argsSummary || 'rejected')).slice(0, 160),
+          });
+        }
+      }
+    }
+
+    if (norm.role === 'user' && typeof norm.content === 'string') {
+      const text = norm.content.trim();
+      if (/(?:不要|禁止|必须|务必|严禁|不能|never|must|do not)/i.test(text) && constraints.length < 10) {
+        constraints.push(redactSecrets(text).slice(0, 180));
+      }
+    }
+  }
+
+  if (Array.isArray(extra.openTasks)) {
+    for (const task of extra.openTasks.slice(0, 20)) {
+      if (!task || typeof task !== 'object') continue;
+      openTasks.push({
+        taskId: String(task.taskId || task.id || ''),
+        kind: String(task.kind || 'background'),
+        status: String(task.status || 'running'),
+        summary: redactSecrets(String(task.summary || task.title || '')).slice(0, 140),
+      });
+    }
+  }
+
+  const attachmentManifest = gatherAttachmentManifest(list);
+
+  return stripSecrets({
+    activePlan,
+    rejectedApprovals: rejectedApprovals.slice(-10),
+    editedFiles: [...editedFilesSet].slice(0, 50),
+    attachmentManifest,
+    openTasks,
+    constraints,
+  });
+}
+
 /** Replace `plan.older` with a single summary bubble; returns a new array. */
-function applyCompact(messages, plan, summary) {
+function applyCompact(messages, plan, summary, opts = {}) {
   const source = Array.isArray(messages) ? messages : [];
   const keepCount = plan && Array.isArray(plan.keep) ? Math.min(source.length, plan.keep.length) : 0;
   const keep = source.slice(source.length - keepCount).map(normalizeMessage);
   const older = source.slice(0, source.length - keepCount);
   const attachmentManifest = gatherAttachmentManifest(older);
+  const preservedState = opts.preservedState || extractPreservedState(older, opts.extraState);
   const content = `${SUMMARY_PREFIX.replace('%d', String(older.length))}\n${String(summary || '').trim()}`;
   const summaryMsg = createMessageV2({
     role: 'assistant', content,
     parts: [{ type: PART_TYPES.TEXT, text: content }, ...attachmentManifest],
     attachmentManifest,
-    compact: true, compactAt: Date.now(), compactedCount: older.length, createdAt: Date.now(),
+    compact: true,
+    compactAt: Number.isFinite(opts.compactAt) ? opts.compactAt : Date.now(),
+    compactedCount: older.length,
+    compactArchiveId: typeof opts.compactArchiveId === 'string' ? opts.compactArchiveId : undefined,
+    compactMode: typeof opts.compactMode === 'string' ? opts.compactMode : undefined,
+    preservedState,
+    createdAt: Number.isFinite(opts.createdAt) ? opts.createdAt : Date.now(),
   });
   return [summaryMsg, ...keep];
 }
@@ -266,6 +363,7 @@ async function generateCompactArtifacts({
 
 module.exports = {
   gatherAttachmentManifest,
+  extractPreservedState,
   approxTokensFromText,
   approxTokensFromMessages,
   planCompact,

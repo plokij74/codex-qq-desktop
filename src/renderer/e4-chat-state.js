@@ -73,9 +73,20 @@
       ? String(raw.legacyPeer || peer || 'legacy')
       : (raw.legacyPeer || null);
     session.peer = session.identityType === 'demo-contact' ? 'demo-contact' : 'codex';
+    session.lineage = normalizeLineage(raw.lineage);
     session.messages = (Array.isArray(raw.messages) ? raw.messages : [])
       .map((message) => normalizeMessageSource(message, session.identityType === 'demo-contact'));
     return session;
+  }
+
+  function normalizeLineage(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const allowedKinds = ['branch', 'duplicate', 'import', 'archive_restore'];
+    if (!allowedKinds.includes(raw.kind)) return undefined;
+    const parentSessionId = boundedString(raw.parentSessionId, 128) || null;
+    const parentMessageId = boundedString(raw.parentMessageId, 128) || null;
+    const branchedAt = Number.isFinite(raw.branchedAt) && raw.branchedAt >= 0 ? Math.floor(raw.branchedAt) : 0;
+    return { kind: raw.kind, parentSessionId, parentMessageId, branchedAt };
   }
 
   function emptyDraft() {

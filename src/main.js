@@ -124,6 +124,7 @@ const { configFingerprint } = require('./ai/mcp-session-manager');
 const {
   planCompact,
   serializeOlderTranscript,
+  extractPreservedState,
   applyCompact,
   generateCompactArtifacts,
 } = require('./ai/session-compact');
@@ -132,6 +133,10 @@ const {
   exportSessionJson,
   defaultExportFilename,
 } = require('./ai/session-export');
+const { createCompactArchiveStore } = require('./ai/compact-archive-store');
+const { executeRuntimeCompact } = require('./ai/runtime-compact');
+const { createRunCheckpointStore, CHECKPOINT_STATUS } = require('./ai/run-checkpoint-store');
+const { createSessionLifecycleController } = require('./ai/session-lifecycle-ipc');
 const {
   projectToModelMessagesWithoutStorageTruncation,
   createMessageV2,
@@ -1347,6 +1352,7 @@ if (!hasSingleInstanceLock) {
     // such before any window asks for it. This never re-runs a command.
     try { getEngineeringIpc().restoreAtStartup(); } catch {}
     try { getBackgroundTaskManager().restoreAtStartup(); } catch {}
+    try { getRunCheckpointStore(); } catch {}
     createWindow();
     if (process.platform === 'win32') app.setAppUserModelId?.('com.codex.qqdesktop');
     powerMonitor?.on?.('suspend', () => {
@@ -1977,10 +1983,37 @@ async function compactAcceptedHistory(messages, payload, lease, manual) {
     candidateChatFn: boundModelChat(binding, settings, { kind: 'memory-candidate', signal: lease.abort.signal, onUsage, operationBudget: lease.operationBudget }),
   });
   if (lease.abort.signal.aborted) throwAborted();
-  const compacted = applyCompact(messages, plan, artifacts.summary);
+  const preservedState = extractPreservedState(plan.older);
+  const compactMode = manual ? 'manual' : 'auto_send';
+  let compactArchiveId = null;
+  if (lease.sessionId) {
+    try {
+      const saved = getCompactArchiveStore().saveArchive({
+        sessionId: lease.sessionId,
+        compactMode,
+        summary: artifacts.summary,
+        originalMessages: plan.older,
+        preservedState,
+      });
+      compactArchiveId = saved.archiveId;
+      broadcastSessionEvent({
+        type: 'archive-saved',
+        sessionId: lease.sessionId,
+        archiveId: compactArchiveId,
+        compactMode,
+        messageCount: plan.older.length,
+      });
+    } catch { /* archive persistence must not block compact result */ }
+  }
+  const compacted = applyCompact(messages, plan, artifacts.summary, {
+    compactArchiveId,
+    compactMode,
+    preservedState,
+  });
   if (compacted[0]) compacted[0] = { ...compacted[0], modelSource: lease.modelSource };
   if (lease.attachmentRun) await lease.attachmentRun.syncMessageLinks(compacted);
   return { ok: true, needed: true, messages: compacted, compactedCount: plan.older.length,
+    compactArchiveId, compactMode, preservedState,
     approxTokens: plan.approxTokens, olderApproxTokens: plan.olderApproxTokens, usage: compactUsage,
     candidates: artifacts.candidates, candidateWarning: artifacts.candidateWarning };
 }
@@ -1989,27 +2022,8 @@ async function executeAcceptedCompact(payload, lease) {
   return compactAcceptedHistory(Array.isArray(payload.messages) ? payload.messages : [], payload, lease, true);
 }
 
-/** Phase D.1 export: serialize here, then write wherever the user picks. */
-ipcMain.handle('session:export', async (_e, payload = {}) => {
-  try {
-    const format = payload.format === 'json' ? 'json' : 'md';
-    const session = payload.session && typeof payload.session === 'object' ? payload.session : {};
-    const content = format === 'json' ? exportSessionJson(session) : exportSessionMarkdown(session);
-    const win = BrowserWindow.getFocusedWindow();
-    const result = await dialog.showSaveDialog(win || undefined, {
-      title: '导出会话',
-      defaultPath: defaultExportFilename(session, format),
-      filters: format === 'json'
-        ? [{ name: 'JSON', extensions: ['json'] }]
-        : [{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }],
-    });
-    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
-    fs.writeFileSync(result.filePath, content, 'utf8');
-    return { ok: true, path: result.filePath, bytes: Buffer.byteLength(content, 'utf8') };
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
-  }
-});
+/** Phase D.1 + E12 export: serialize here (md / json v2 / controlled bundle), then write wherever the user picks. */
+ipcMain.handle('session:export', async (_e, payload = {}) => getSessionLifecycleController().handleExport(payload || {}));
 
 /**
  * Phase D.2 memory channels — UI-driven, so no PermissionGate (the tiers gate
@@ -3178,6 +3192,69 @@ async function executeAcceptedChat(event, payload, opts, lease) {
     const useAgent = contextPolicy.toolsAllowed && shouldUseAgent({ settings, project, modelBinding });
 
     if (useAgent) {
+      const checkpointStore = getRunCheckpointStore();
+      const bindingFp = `${project?.path || ''}|${modelBinding?.providerId || ''}|${modelBinding?.model || ''}`;
+      let latestCompactArchiveId = null;
+
+      const runtimeCompactController = {
+        async maybeCompact({ working, settings: rtSettings, modelBinding: rtBinding, chatFn: rtChatFn, signal: rtSignal, runBudget: rtBudget }) {
+          const queuedReq = runtimeCompactQueue.get(runId) || null;
+          if (queuedReq) runtimeCompactQueue.delete(runId);
+          const manual = Boolean(queuedReq);
+          if (!manual && rtSettings?.runtimeAutoCompact !== true) return { compacted: false };
+          const res = await executeRuntimeCompact({
+            working,
+            settings: rtSettings,
+            modelBinding: rtBinding,
+            chatFn: rtChatFn,
+            signal: rtSignal,
+            runBudget: rtBudget,
+            archiveStore: getCompactArchiveStore(),
+            sessionId,
+            manual,
+            keepGroups: queuedReq?.keepGroups,
+            onUsage: emit,
+          });
+          if (res?.compacted) {
+            if (res.archiveId) latestCompactArchiveId = res.archiveId;
+            broadcastSessionEvent({
+              type: 'runtime-compacted',
+              sessionId,
+              runId,
+              mode: res.mode,
+              archiveId: res.archiveId || null,
+              compactedCount: res.compactedCount || 0,
+              approxTokensBefore: res.approxTokensBefore,
+              approxTokensAfter: res.approxTokensAfter,
+            });
+          }
+          return res;
+        },
+      };
+
+      const onCheckpoint = (cpEvent) => {
+        if (!sessionId) return;
+        try {
+          const saved = checkpointStore.save({
+            sessionId,
+            runId,
+            status: cpEvent.status || CHECKPOINT_STATUS.RUNNING,
+            turn: cpEvent.turn || 0,
+            projectPath: project?.path || '',
+            bindingFingerprint: bindingFp,
+            compactArchiveId: latestCompactArchiveId,
+            pendingTool: cpEvent.pendingTool || null,
+          });
+          broadcastSessionEvent({
+            type: 'checkpoint-updated',
+            sessionId,
+            runId,
+            status: saved.status,
+            turn: saved.turn,
+          });
+        } catch { /* checkpoint persistence must not break agent run */ }
+      };
+
       const result = await runAgentLoop({
         automaticProjectContext: !lease.attachmentRun,
         project,
@@ -3191,11 +3268,28 @@ async function executeAcceptedChat(event, payload, opts, lease) {
         signal,
         agentMode,
         registry: project?.path ? undefined : createMemoryOnlyRegistry(),
+        runtimeCompactController,
+        onCheckpoint,
         extensions: {
           ...(runExtensions || {}),
           resolveWebSearchApiKey: () => resolveWebSearchApiKey(userDataPath()),
         },
       });
+      runtimeCompactQueue.delete(runId);
+      if (sessionId) {
+        try {
+          checkpointStore.save({
+            sessionId,
+            runId,
+            status: CHECKPOINT_STATUS.COMPLETED,
+            turn: result.turns || 0,
+            projectPath: project?.path || '',
+            bindingFingerprint: bindingFp,
+            compactArchiveId: latestCompactArchiveId,
+            pendingTool: null,
+          });
+        } catch { /* ignore */ }
+      }
       const out = {
         content: result.content,
         applied: result.applied,
@@ -3734,3 +3828,110 @@ ipcMain.handle('tasks:logs', async (_event, payload = {}) => {
 ipcMain.handle('tasks:summary', async () => {
   return getBackgroundTaskManager().summary();
 });
+
+// --- Phase E12: Session Lifecycle IPC (isolated session:event channel) ---
+let _compactArchiveStore = null;
+let _runCheckpointStore = null;
+let _sessionLifecycleController = null;
+const runtimeCompactQueue = new Map();
+
+function broadcastSessionEvent(event) {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+        safeSend(win.webContents, 'session:event', event);
+      }
+    }
+  } catch { /* ignore broadcast failures during shutdown */ }
+}
+
+function getCompactArchiveStore() {
+  if (!_compactArchiveStore) {
+    const s = modelSettings();
+    _compactArchiveStore = createCompactArchiveStore({
+      userDataPath: userDataPath(),
+      maxPerSession: s.compactArchiveMaxPerSession,
+      maxBytes: s.compactArchiveMaxBytes,
+    });
+  }
+  return _compactArchiveStore;
+}
+
+function getRunCheckpointStore() {
+  if (!_runCheckpointStore) {
+    _runCheckpointStore = createRunCheckpointStore({ userDataPath: userDataPath() });
+    try { _runCheckpointStore.hydrateOnStartup(); } catch { /* ignore */ }
+  }
+  return _runCheckpointStore;
+}
+
+function getSessionLifecycleController() {
+  if (!_sessionLifecycleController) {
+    _sessionLifecycleController = createSessionLifecycleController({
+      compactArchiveStore: getCompactArchiveStore(),
+      runCheckpointStore: getRunCheckpointStore(),
+      getAttachmentStore: () => attachmentStore,
+      getBackgroundTaskStore: () => (typeof getBackgroundTaskManager === 'function' ? getBackgroundTaskManager().store : null),
+      getActiveForegroundRun: () => {
+        const cur = foregroundModels?.current;
+        if (!cur) return null;
+        return {
+          runId: cur.runId,
+          sessionId: cur.sessionId,
+          senderId: cur.sender?.id ?? null,
+        };
+      },
+      queueRuntimeCompactForRun: ({ runId, keepGroups }) => {
+        if (!runId) return false;
+        runtimeCompactQueue.set(runId, { keepGroups, queuedAt: Date.now() });
+        return true;
+      },
+      emitSessionEvent: broadcastSessionEvent,
+      showSaveDialog: async (opts) => dialog.showSaveDialog(BrowserWindow.getFocusedWindow() || undefined, opts),
+      showOpenDialog: async (opts) => dialog.showOpenDialog(BrowserWindow.getFocusedWindow() || undefined, opts),
+      getSettings: () => modelSettings(),
+    });
+  }
+  _sessionLifecycleController.syncArchiveLimitsFromSettings();
+  return _sessionLifecycleController;
+}
+
+ipcMain.handle('session:importPreview', async (event, payload = {}) => (
+  getSessionLifecycleController().handleImportPreview(event?.sender?.id, payload || {})
+));
+ipcMain.handle('session:importCommit', async (event, payload = {}) => (
+  getSessionLifecycleController().handleImportCommit(event?.sender?.id, payload || {})
+));
+ipcMain.handle('session:duplicate', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleDuplicate(payload || {})
+));
+ipcMain.handle('session:branch', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleBranch(payload || {})
+));
+ipcMain.handle('session:search', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleSearch(payload || {})
+));
+ipcMain.handle('session:compactArchive:list', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCompactArchiveList(payload || {})
+));
+ipcMain.handle('session:compactArchive:get', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCompactArchiveGet(payload || {})
+));
+ipcMain.handle('session:compactArchive:restore', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCompactArchiveRestore(payload || {})
+));
+ipcMain.handle('session:requestRuntimeCompact', async (event, payload = {}) => (
+  getSessionLifecycleController().handleRequestRuntimeCompact(event?.sender?.id, payload || {})
+));
+ipcMain.handle('session:checkpoint:list', async () => (
+  getSessionLifecycleController().handleCheckpointList()
+));
+ipcMain.handle('session:checkpoint:reconcile', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCheckpointReconcile(payload || {})
+));
+ipcMain.handle('session:checkpoint:resume', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCheckpointResume(payload || {})
+));
+ipcMain.handle('session:checkpoint:dismiss', async (_event, payload = {}) => (
+  getSessionLifecycleController().handleCheckpointDismiss(payload || {})
+));

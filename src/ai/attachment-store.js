@@ -1110,7 +1110,199 @@ function createAttachmentStore({ cacheRoot, profileNamespace, safeStorage, reade
     closing = (async () => { await Promise.allSettled([...operations]); cleanupClosed(); return cacheStatus(); })();
     return closing;
   }
-  return Object.freeze({ initialize, createNamespace, getNamespace, getLinkRevisions, importBatch, getRecord, read, list, hold, syncDraftLinks, syncMessageLinks, removeFromDraft, deleteCopy, clear, cacheStatus, close });
+  /**
+   * E12: Clone selected attachment records from sourceNamespace into targetNamespace.
+   * Reuses underlying encrypted/memory blobs (ref-counted via records) with new attachmentIds
+   * so deleting or modifying one session never affects the other.
+   */
+  async function cloneNamespaceAttachments({ sourceNamespace, targetNamespace, targetSessionId, attachmentIds } = {}, options = {}) {
+    const srcNs = namespaceFor(sourceNamespace);
+    const dstNs = namespaceFor(targetNamespace, targetSessionId);
+    if (targetSessionId !== undefined && targetSessionId !== dstNs.sessionId) throw error('ATTACHMENT_REFERENCE_INVALID');
+    const wantedIds = Array.isArray(attachmentIds) ? [...new Set(attachmentIds.filter(Boolean))] : null;
+    const srcRows = [...records.values()].filter((row) =>
+      row.sessionNamespaceRef === srcNs.namespaceRef
+      && row.status === 'ready'
+      && (!wantedIds || wantedIds.includes(row.attachmentId))
+    );
+    const missingIds = wantedIds
+      ? wantedIds.filter((id) => !srcRows.some((r) => r.attachmentId === id))
+      : [];
+    if (!srcRows.length) {
+      return { idMap: {}, clonedCount: 0, missingIds, namespace: nsSnapshot(dstNs) };
+    }
+    return withWork(options, async (work, signal) => {
+      assertOpen(signal);
+      await collect(work, signal, { persistChanges: false });
+      if (records.size + srcRows.length > LIMITS.MAX_CACHE_RECORDS) throw error('ATTACHMENT_CACHE_LIMIT');
+      const at = clock();
+      const idMap = {};
+      const newRows = [];
+      const rowAllocations = [];
+      try {
+        for (const src of srcRows) {
+          assertOpen(signal);
+          const blob = blobs.get(src.blobKey);
+          if (!blob || blob.deleted) {
+            missingIds.push(src.attachmentId);
+            continue;
+          }
+          const newId = random('att_');
+          const cloned = {
+            ...src,
+            attachmentId: newId,
+            logicalSessionId: dstNs.sessionId,
+            sessionNamespaceRef: dstNs.namespaceRef,
+            createdAt: at,
+            lastAccessAt: at,
+            expiresAt: at + LIMITS.CACHE_IDLE_TTL_MS,
+            refGeneration: 1,
+            draftLinked: false,
+            messageLinked: true,
+            leaseCount: 0,
+            status: 'ready',
+            allocation: null,
+          };
+          cloned.allocation = budget.reserveRetained(metadataBytes(cloned));
+          rowAllocations.push(cloned.allocation);
+          newRows.push(cloned);
+          idMap[src.attachmentId] = newId;
+        }
+        if (newRows.length && mode === 'encrypted' && ioAvailable()) {
+          await persist(work, signal, { extraRows: newRows, extraBlobs: [], durableNs: new Set([dstNs.namespaceRef]), expectedEpoch: epoch });
+          dstNs.durable = true;
+        }
+        for (const row of newRows) records.set(row.attachmentId, row);
+        dstNs.lastAccessAt = at;
+        if (newRows.length) { epoch++; dirty = true; }
+        return { idMap, clonedCount: newRows.length, missingIds: [...new Set(missingIds)], namespace: nsSnapshot(dstNs) };
+      } catch (e) {
+        for (const allocation of rowAllocations) release(allocation);
+        if (e.code === 'ABORTED' || closed || signal?.aborted) throw error('ABORTED');
+        throw e.code ? error(e.code) : error('ATTACHMENT_STORAGE_UNAVAILABLE');
+      }
+    });
+  }
+
+  /**
+   * E12: Read selected attachments in a namespace as portable bundle items
+   * (application-owned copies only; never re-reads host filesystem originals).
+   */
+  async function exportNamespaceBundle(locator, { attachmentIds, maxItems = 32, maxRawBytes = 16 * 1024 * 1024 } = {}, options = {}) {
+    const ns = namespaceFor(locator);
+    const wanted = Array.isArray(attachmentIds) && attachmentIds.length
+      ? [...new Set(attachmentIds.filter(Boolean))]
+      : [...records.values()].filter((r) => r.sessionNamespaceRef === ns.namespaceRef && r.status === 'ready').map((r) => r.attachmentId);
+    const items = [];
+    const omitted = [];
+    let totalBytes = 0;
+    for (const id of wanted) {
+      const row = records.get(id);
+      if (!row || row.sessionNamespaceRef !== ns.namespaceRef || row.status !== 'ready') {
+        omitted.push({ attachmentId: String(id), name: row?.name || 'unnamed_file', reason: 'missing_or_deleted' });
+        continue;
+      }
+      if (items.length >= maxItems) {
+        omitted.push({ attachmentId: row.attachmentId, name: row.name, reason: 'max_items_exceeded' });
+        continue;
+      }
+      if (totalBytes + row.rawByteLength > maxRawBytes) {
+        omitted.push({ attachmentId: row.attachmentId, name: row.name, reason: 'max_bytes_exceeded' });
+        continue;
+      }
+      let handle = null;
+      try {
+        handle = await read(row.attachmentId, locator, options);
+        const copy = Buffer.from(handle.bytes);
+        totalBytes += copy.length;
+        items.push({
+          attachmentId: row.attachmentId,
+          refVersion: row.recordVersion || 1,
+          mediaKind: row.mediaKind || 'text',
+          format: row.format || null,
+          name: row.name,
+          mimeType: row.mimeType,
+          source: row.sourceKind || 'user_upload',
+          rawBytes: copy,
+          provenance: row.provenance || null,
+          image: row.image || null,
+        });
+      } catch {
+        omitted.push({ attachmentId: row.attachmentId, name: row.name, reason: 'read_failed' });
+      } finally {
+        await handle?.release?.();
+      }
+    }
+    return { items, omitted, totalBytes };
+  }
+
+  /**
+   * E12: Import validated bundle items into a target namespace one by one so
+   * any single unsupported/corrupt item degrades safely without aborting the batch.
+   */
+  async function importBundleAttachments({ namespace, sessionId, items = [] } = {}, options = {}) {
+    const ns = namespaceFor(namespace, sessionId);
+    if (sessionId !== ns.sessionId) throw error('ATTACHMENT_REFERENCE_INVALID');
+    const idMap = {};
+    const imported = [];
+    const degraded = [];
+    for (const item of (Array.isArray(items) ? items : [])) {
+      if (!item || !Buffer.isBuffer(item.rawBytes)) {
+        degraded.push({ attachmentId: String(item?.attachmentId || ''), name: String(item?.name || 'unnamed_file'), status: 'corrupt', reason: '附件字节无效' });
+        continue;
+      }
+      try {
+        const textLen = item.mediaKind === 'image' ? 0 : item.rawBytes.toString('utf8').length;
+        const capture = item.mediaKind === 'image'
+          ? {
+              name: item.name,
+              mimeType: item.mimeType || 'image/png',
+              sourceKind: item.source || 'user_upload',
+              mediaKind: 'image',
+              rawBytes: item.rawBytes,
+              rawDigest: item.rawDigest,
+              sourceDigest: item.rawDigest,
+              sourceByteLength: item.rawBytes.length,
+              sourceMimeType: item.mimeType || 'image/png',
+              image: item.image,
+            }
+          : {
+              name: item.name,
+              mimeType: item.mimeType || 'text/plain',
+              sourceKind: item.source || 'user_upload',
+              rawBytes: item.rawBytes,
+              rawDigest: item.rawDigest,
+              extractedChars: textLen,
+              selectedChars: Math.min(textLen, LIMITS.MAX_FILE_TEXT_CODEPOINTS),
+            };
+        const res = await importBatch({ namespace: ns.namespaceRef, sessionId: ns.sessionId, captures: [capture] }, options);
+        const ref = res.refs && res.refs[0];
+        if (ref) {
+          idMap[item.attachmentId] = ref.attachmentId;
+          imported.push({ oldAttachmentId: item.attachmentId, newAttachmentId: ref.attachmentId, name: ref.name });
+        }
+      } catch (e) {
+        degraded.push({
+          attachmentId: String(item.attachmentId || ''),
+          name: String(item.name || 'unnamed_file'),
+          status: e?.code === 'ATTACHMENT_FILE_LIMIT' || e?.code === 'ATTACHMENT_IMAGE_LIMIT' ? 'unsupported' : 'corrupt',
+          reason: e?.code || 'ATTACHMENT_IMPORT_FAILED',
+        });
+      }
+    }
+    return { idMap, imported, degraded, namespace: nsSnapshot(ns) };
+  }
+
+  return Object.freeze({
+    initialize, createNamespace, getNamespace, getLinkRevisions, importBatch,
+    cloneNamespaceRecords: cloneNamespaceAttachments,
+    cloneNamespaceAttachments,
+    exportNamespaceAttachments: exportNamespaceBundle,
+    exportNamespaceBundle,
+    importBundleAttachments,
+    getRecord, read, list, hold, syncDraftLinks, syncMessageLinks,
+    removeFromDraft, deleteCopy, clear, cacheStatus, close,
+  });
 }
 
 module.exports = { createAttachmentStore, createElectronSafeStorageAdapter };
