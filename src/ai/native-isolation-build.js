@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const directory = path.resolve(__dirname, '../native/windows-isolation').replace(/\.asar([\\/])/, '.asar.unpacked$1');
-const sourcePaths = ['Launcher.cs', 'ImageDecoder.cs', 'ParserBroker.cs', 'OfficeParser.cs', 'ArchiveParser.cs', 'PdfMediaOcrParser.cs', 'PtyBroker.cs'].map(name => path.join(directory, name));
+const NATIVE_SOURCE_FILES = Object.freeze(['Launcher.cs', 'ImageDecoder.cs', 'ParserBroker.cs', 'OfficeParser.cs', 'ArchiveParser.cs', 'PdfMediaOcrParser.cs', 'PtyBroker.cs']);
+const sourcePaths = NATIVE_SOURCE_FILES.map(name => path.join(directory, name));
 const sourceHash = () => hash(Buffer.concat(sourcePaths.map(file => Buffer.concat([Buffer.from(path.basename(file) + '\0'), fs.readFileSync(file), Buffer.from('\0')]))));
 const executablePath = path.join(directory, 'Launcher.exe');
 const manifestPath = path.join(directory, 'Launcher.manifest.json');
@@ -33,4 +34,4 @@ function buildNativeLauncher() {
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   return inspectNativeBuild();
 }
-module.exports = { inspectNativeBuild, buildNativeLauncher, hash };
+module.exports = { inspectNativeBuild, buildNativeLauncher, hash, NATIVE_SOURCE_FILES };

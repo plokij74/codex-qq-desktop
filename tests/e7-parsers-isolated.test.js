@@ -110,8 +110,7 @@ test('T5 PDF adapter: plain & FlateDecode text, page provenance, encryption/JS r
 
 test('T6 OCR adapter: executes in LPAC worker and returns OCR empty/unavailable cleanly without external calls', { skip: !isWindows }, async () => {
   // 1x1 solid PNG has no text -> must return ATTACHMENT_OCR_EMPTY (if WinRT OCR works in LPAC) or ATTACHMENT_OCR_UNAVAILABLE (fail-closed)
-  const { decodeImage } = require('../src/ai/image-decoder');
-  // Create a valid 16x16 white PNG via raw PNG builder or minimal valid PNG
+  // Create an already-normalized 16x16 8-bit RGBA white PNG directly so this test does not race e6-image-native on Local\CodexE6Image mutex
   const zlib = require('node:zlib');
   const crcTable = new Uint32Array(256);
   for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTable[i] = c >>> 0; }
@@ -132,15 +131,10 @@ test('T6 OCR adapter: executes in LPAC worker and returns OCR empty/unavailable 
     chunk('IDAT', zlib.deflateSync(rows)),
     chunk('IEND', Buffer.alloc(0)),
   ]);
-  const decoded = await decodeImage(png);
-  try {
-    await assert.rejects(
-      () => recognizeImageOcr(decoded.bytes),
-      (e) => e.code === 'ATTACHMENT_OCR_EMPTY' || e.code === 'ATTACHMENT_OCR_UNAVAILABLE'
-    );
-  } finally {
-    decoded.release();
-  }
+  await assert.rejects(
+    () => recognizeImageOcr(png),
+    (e) => e.code === 'ATTACHMENT_OCR_EMPTY' || e.code === 'ATTACHMENT_OCR_UNAVAILABLE'
+  );
 });
 
 test('T7 Media adapter: wav/mp4/webm container inspection, duration limit, and capability gates', { skip: !isWindows }, async () => {

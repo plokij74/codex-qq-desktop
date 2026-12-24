@@ -20,7 +20,8 @@ public class E3ChildSpawn {
  [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr handle);
  [DllImport("kernel32.dll",SetLastError=true)]static extern IntPtr VirtualAlloc(IntPtr address,UIntPtr size,uint allocation,uint protect);
  [DllImport("kernel32.dll")]static extern bool VirtualFree(IntPtr address,UIntPtr size,uint kind);
- public static int Start(string script,bool breakaway) {string exe=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\\v1.0\\powershell.exe");SI si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcess(exe,new StringBuilder("\\\""+exe+"\\\" -NoLogo -NoProfile -NonInteractive -EncodedCommand "+script),IntPtr.Zero,IntPtr.Zero,false,0x08000000u|(breakaway?0x01000000u:0u),IntPtr.Zero,Environment.CurrentDirectory,ref si,out pi))return -Marshal.GetLastWin32Error();CloseHandle(pi.thread);CloseHandle(pi.process);return (int)pi.pid;}
+ public static int Start(string script,bool breakaway) {return Start(script,breakaway,false);}
+ public static int Start(string script,bool breakaway,bool suspended) {string exe=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\\v1.0\\powershell.exe");SI si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcess(exe,new StringBuilder("\\\""+exe+"\\\" -NoLogo -NoProfile -NonInteractive -EncodedCommand "+script),IntPtr.Zero,IntPtr.Zero,false,0x08000000u|(breakaway?0x01000000u:0u)|(suspended?0x00000004u:0u),IntPtr.Zero,Environment.CurrentDirectory,ref si,out pi))return -Marshal.GetLastWin32Error();CloseHandle(pi.thread);CloseHandle(pi.process);return (int)pi.pid;}
  public static bool Memory() {IntPtr p=VirtualAlloc(IntPtr.Zero,new UIntPtr(600u*1024u*1024u),0x3000,4);if(p==IntPtr.Zero)return false;VirtualFree(p,UIntPtr.Zero,0x8000);return true;}
 }`;
 function fixture() {
@@ -86,7 +87,7 @@ test('E3 native lifecycle: CREATE_BREAKAWAY_FROM_JOB is denied, not silently all
 test('E3 native lifecycle: active process quota refuses a process bomb and leaves no child', real, async () => {
   const f = fixture();
   try {
-    const command = "Add-Type -Path './process.cs';$ids=New-Object Collections.Generic.List[int];$denied=0;for($i=0;$i -lt 22;$i++){$id=[E3ChildSpawn]::Start(" + quote(encoded('Start-Sleep -Seconds 60')) + ",$false);if($id -le 0){$denied=$id;break};$ids.Add($id)};[ordered]@{ids=@($ids);denied=$denied}|ConvertTo-Json -Compress";
+    const command = "Add-Type -Path './process.cs';$ids=New-Object Collections.Generic.List[int];$denied=0;for($i=0;$i -lt 22;$i++){$id=[E3ChildSpawn]::Start(" + quote(encoded('Start-Sleep -Seconds 60')) + ",$false,$true);if($id -le 0){$denied=$id;break};$ids.Add($id)};[ordered]@{ids=@($ids);denied=$denied}|ConvertTo-Json -Compress";
     const result = await run(f.root, command); assertDone(result); const out = JSON.parse(result.stdout.trim()); assert.ok(out.ids.length > 0 && out.ids.length <= 15, JSON.stringify(out)); assert.ok(out.denied < 0, JSON.stringify(out)); for (const pid of out.ids) assert.equal(exists(pid), false);
   } finally { f.cleanup(); }
 });
