@@ -329,6 +329,11 @@ contextBridge.exposeInMainWorld('codex', {
   listWorktreeResults: (payload) => ipcRenderer.invoke('worktree:list', payload || {}),
   getWorktreeResult: (payload) => ipcRenderer.invoke('worktree:get', payload || {}),
   applyWorktreeResult: (payload) => ipcRenderer.invoke('worktree:apply', payload || {}),
+  inspectWorktreePatch: (payload) => ipcRenderer.invoke('worktree:inspect-patch', payload || {}),
+  applyWorktreePartial: (payload) => ipcRenderer.invoke('worktree:apply-partial', payload || {}),
+  discardWorktreePartial: (payload) => ipcRenderer.invoke('worktree:discard-partial', payload || {}),
+  resolveWorktreeConflict: (payload) => ipcRenderer.invoke('worktree:resolve-conflict', payload || {}),
+  verifyWorktreePartial: (payload) => ipcRenderer.invoke('worktree:verify-partial', payload || {}),
   discardWorktreeResult: (payload) => ipcRenderer.invoke('worktree:discard', payload || {}),
   retryCollectWorktreeResult: (payload) => ipcRenderer.invoke('worktree:retryCollect', payload || {}),
   cleanupWorktreeResult: (payload) => ipcRenderer.invoke('worktree:cleanup', payload || {}),
@@ -518,6 +523,21 @@ contextBridge.exposeInMainWorld('codex', {
       const listener = (_e, data) => cb(data);
       ipcRenderer.on('session:event', listener);
       return () => ipcRenderer.removeListener('session:event', listener);
+    },
+  }),
+  // Phase E13: File Checkpoints frozen namespace (isolated checkpoint:event channel)
+  checkpoints: Object.freeze({
+    list: (payload = {}) => ipcRenderer.invoke('checkpoint:list', payload || {}),
+    get: (payload = {}) => ipcRenderer.invoke('checkpoint:get', payload || {}),
+    previewRestore: (payload = {}) => ipcRenderer.invoke('checkpoint:preview-restore', payload || {}),
+    undo: (payload = {}) => ipcRenderer.invoke('checkpoint:undo', payload || {}),
+    redo: (payload = {}) => ipcRenderer.invoke('checkpoint:redo', payload || {}),
+    pin: (payload = {}) => ipcRenderer.invoke('checkpoint:pin', payload || {}),
+    prune: (payload = {}) => ipcRenderer.invoke('checkpoint:prune', payload || {}),
+    onEvent: (cb) => {
+      const listener = (_e, data) => cb(data);
+      ipcRenderer.on('checkpoint:event', listener);
+      return () => ipcRenderer.removeListener('checkpoint:event', listener);
     },
   }),
 });

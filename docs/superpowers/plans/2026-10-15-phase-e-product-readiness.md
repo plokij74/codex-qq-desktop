@@ -243,6 +243,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 
 ## E13：Checkpoint、撤销、脏基线与细粒度应用
 
+设计规格见 [E13 spec](<../specs/2026-12-24-phase-e13-checkpoint-undo-dirty-base-granular-apply-design.md>)。实施计划见 [E13 plan](<2026-12-24-phase-e13-checkpoint-undo-dirty-base-granular-apply.md>)。2026-12-24 已完成 T1–T7 代码实施与离线单测/集成测试验证（6 组新增 E13 测试 14/14 通过 + 10 组回归测试 68/68 通过；未执行 Electron 实机 GUI 验收）。
+
 前置：E2、E3、E10、E12。
 
 - 为文件变更建立明确 checkpoint/事务边界、变更清单和恢复预览，覆盖修改、新建、删除、重命名及声明支持的二进制文件。

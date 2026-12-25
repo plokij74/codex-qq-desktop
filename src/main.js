@@ -153,6 +153,7 @@ const { fetchUrl } = require('./ai/web-fetch');
 const { aggregate } = require('./ai/usage');
 const { createWorktreeManager } = require('./ai/worktree');
 const { createWorktreeIpcHandlers } = require('./ai/worktree-ipc');
+const { createCheckpointIpcHandlers } = require('./ai/checkpoint-ipc');
 const { createEngineeringIpcHandlers } = require('./ai/engineering-ipc');
 const { createCiWatchNotifier } = require('./ai/ci-watch-notifications');
 const { createSubagentRuntime } = require('./ai/subagent-runtime');
@@ -751,6 +752,39 @@ const worktreeIpc = createWorktreeIpcHandlers({
     return shell.openPath(target);
   },
   openExternal: async (url) => shell.openExternal(url),
+  getFileCheckpointStore: (projectPath) => checkpointIpc.getStoreForProject(projectPath),
+  runPartialVerify: async (event, payload) => {
+    const eng = getEngineeringIpc();
+    if (!payload?.profileId) {
+      const list = eng.profiles(event, { projectBindingId: payload?.projectBindingId });
+      const enabled = (list?.profiles || []).find((p) => p.enabled !== false);
+      if (!enabled) return { ok: true, passed: true, skipped: true };
+      const started = await eng.run(event, { projectBindingId: payload?.projectBindingId, profileId: enabled.id });
+      if (!started?.ok) return { ok: false, passed: false, error: started?.error || '局部验证启动失败' };
+      return { ok: true, passed: started.status !== 'failed', jobRef: started.jobRef || null };
+    }
+    const started = await eng.run(event, { projectBindingId: payload.projectBindingId, profileId: payload.profileId });
+    if (!started?.ok) return { ok: false, passed: false, error: started?.error || '局部验证启动失败' };
+    return { ok: true, passed: started.status !== 'failed', jobRef: started.jobRef || null };
+  },
+});
+const checkpointIpc = createCheckpointIpcHandlers({
+  resolveBinding: worktreeIpc.resolveBinding,
+  getUserDataPath: userDataPath,
+  getSettings: loadSettings,
+  isBusy: () => Boolean(activeRun || manualTerm || worktreeMutation),
+  withMutation: async (fn) => {
+    if (activeRun || manualTerm || worktreeMutation) return { ok: false, code: 'BUSY', error: '有对话或终端正在进行，请稍后重试' };
+    worktreeMutation = true;
+    try { return await fn(); } finally { worktreeMutation = false; }
+  },
+  emitEvent: (event, detail) => {
+    if (event?.sender && !event.sender.isDestroyed?.()) {
+      event.sender.send('checkpoint:event', detail);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('checkpoint:event', detail);
+    }
+  },
 });
 
 /** Accept engineering models synchronously, before private sources or worktrees. */
@@ -2106,6 +2140,11 @@ ipcMain.handle('worktree:unbind', async (event, payload = {}) => {
 ipcMain.handle('worktree:list', async (event, payload = {}) => worktreeIpc.list(event, payload));
 ipcMain.handle('worktree:get', async (event, payload = {}) => worktreeIpc.get(event, payload));
 ipcMain.handle('worktree:apply', async (event, payload = {}) => worktreeIpc.apply(event, payload));
+ipcMain.handle('worktree:inspect-patch', async (event, payload = {}) => worktreeIpc.inspectPatch(event, payload));
+ipcMain.handle('worktree:apply-partial', async (event, payload = {}) => worktreeIpc.applyPartial(event, payload));
+ipcMain.handle('worktree:discard-partial', async (event, payload = {}) => worktreeIpc.discardPartial(event, payload));
+ipcMain.handle('worktree:resolve-conflict', async (event, payload = {}) => worktreeIpc.resolveConflict(event, payload));
+ipcMain.handle('worktree:verify-partial', async (event, payload = {}) => worktreeIpc.verifyPartial(event, payload));
 ipcMain.handle('worktree:discard', async (event, payload = {}) => worktreeIpc.discard(event, payload));
 ipcMain.handle('worktree:retryCollect', async (event, payload = {}) => worktreeIpc.retryCollect(event, payload));
 ipcMain.handle('worktree:cleanup', async (event, payload = {}) => worktreeIpc.cleanup(event, payload));
@@ -2123,6 +2162,15 @@ ipcMain.handle('worktree:pr:reopen', async (event, payload = {}) => worktreeIpc.
 ipcMain.handle('worktree:pr:ready', async (event, payload = {}) => worktreeIpc.readyPr(event, payload));
 ipcMain.handle('worktree:pr:merge', async (event, payload = {}) => worktreeIpc.mergePr(event, payload));
 ipcMain.handle('worktree:pr:open', async (event, payload = {}) => worktreeIpc.openPr(event, payload));
+
+// Phase E13: File Checkpoints (undo/redo) bound to sender-owned worktree project binding.
+ipcMain.handle('checkpoint:list', async (event, payload = {}) => checkpointIpc.list(event, payload));
+ipcMain.handle('checkpoint:get', async (event, payload = {}) => checkpointIpc.get(event, payload));
+ipcMain.handle('checkpoint:preview-restore', async (event, payload = {}) => checkpointIpc.previewRestore(event, payload));
+ipcMain.handle('checkpoint:undo', async (event, payload = {}) => checkpointIpc.undo(event, payload));
+ipcMain.handle('checkpoint:redo', async (event, payload = {}) => checkpointIpc.redo(event, payload));
+ipcMain.handle('checkpoint:pin', async (event, payload = {}) => checkpointIpc.pin(event, payload));
+ipcMain.handle('checkpoint:prune', async (event, payload = {}) => checkpointIpc.prune(event, payload));
 
 // Phase D.11 engineering center. All project access is resolved through the
 // sender-owned worktree binding; renderer payloads never carry a path/command.
@@ -3270,6 +3318,17 @@ async function executeAcceptedChat(event, payload, opts, lease) {
         registry: project?.path ? undefined : createMemoryOnlyRegistry(),
         runtimeCompactController,
         onCheckpoint,
+        runId,
+        fileCheckpointStore: (project?.path && settings.fileCheckpointEnabled !== false)
+          ? checkpointIpc.getStoreForProject(project.path)
+          : null,
+        onFileCheckpoint: (detail) => {
+          try {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('checkpoint:event', { ...detail, projectId: project?.id || '' });
+            }
+          } catch { /* ignore */ }
+        },
         extensions: {
           ...(runExtensions || {}),
           resolveWebSearchApiKey: () => resolveWebSearchApiKey(userDataPath()),
@@ -3294,6 +3353,7 @@ async function executeAcceptedChat(event, payload, opts, lease) {
         content: result.content,
         applied: result.applied,
         fileChanges: result.fileChanges || [],
+        fileCheckpointId: result.fileCheckpointId || null,
         agentLog: result.agentLog,
         turns: result.turns,
         mode: 'agent',

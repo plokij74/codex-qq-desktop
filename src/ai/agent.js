@@ -7,6 +7,7 @@ const {
   readFile,
   writeFile,
   deletePath,
+  renamePath,
   searchReplace,
   previewSearchReplace,
   parseWriteFences,
@@ -44,7 +45,9 @@ const {
   computeCost,
 } = require('./usage');
 
-const MUTATING_TOOLS = new Set(['search_replace', 'write_file', 'delete_path']);
+const { detectGitDirtyPaths } = require('./file-checkpoint-store');
+
+const MUTATING_TOOLS = new Set(['search_replace', 'write_file', 'delete_path', 'rename_path']);
 
 const TOOL_DEFS = [
   { type: 'function', function: { name: 'remote_ci_sources', description: 'List existing GitHub Actions failure snapshots for this project; never returns logs.', parameters: { type: 'object', properties: { limit: { type: 'integer' } }, additionalProperties: false } } },
@@ -155,6 +158,21 @@ const TOOL_DEFS = [
           path: { type: 'string' },
         },
         required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'rename_path',
+      description: 'Rename or move a file inside the project without overwriting an existing destination',
+      parameters: {
+        type: 'object',
+        properties: {
+          old_path: { type: 'string', description: 'Existing relative file path' },
+          new_path: { type: 'string', description: 'Target relative file path' },
+        },
+        required: ['old_path', 'new_path'],
       },
     },
   },
@@ -834,6 +852,7 @@ function toolPath(name, args) {
     if (Array.isArray(args.paths) && args.paths.length) return args.paths[0];
     return undefined;
   }
+  if (name === 'rename_path') return args.new_path || args.old_path || undefined;
   return args.path || args.file || undefined;
 }
 
@@ -868,6 +887,8 @@ function toolSummary(name, args) {
       return `写入 ${p || '?'}`;
     case 'delete_path':
       return `删除 ${p || '?'}`;
+    case 'rename_path':
+      return `重命名 ${args.old_path || '?'} → ${args.new_path || '?'}`;
     case 'run_terminal':
       return `执行: ${String(args.command || '').slice(0, 120)}`;
     case 'git_status':
@@ -954,6 +975,7 @@ function summarizeToolResult(name, parsed) {
   if (name === 'glob') return `files=${(parsed.files && parsed.files.length) || 0}`;
   if (name === 'run_terminal') return `exit=${parsed.code}`;
   if (name === 'delete_path') return `deleted ${parsed.path}`;
+  if (name === 'rename_path') return `renamed ${parsed.oldPath || '?'} -> ${parsed.path}`;
   if (name === 'read_file') return `read ${parsed.path}`;
   if (name === 'git_status') return parsed.summary || 'status';
   if (name === 'git_diff') return parsed.truncated ? 'diff (truncated)' : 'diff';
@@ -1139,6 +1161,22 @@ function previewMutatingTool(name, args, projectRoot, rel) {
       previewMeta: {},
     };
   }
+  if (name === 'rename_path') {
+    const oldRel = String(args.old_path || '').replace(/^\/+/, '');
+    const newRel = String(args.new_path || '').replace(/^\/+/, '');
+    const src = resolveSafe(projectRoot, oldRel);
+    resolveSafe(projectRoot, newRel);
+    if (!fs.existsSync(src)) throw new Error(`源路径不存在: ${oldRel}`);
+    let content = '';
+    try { content = fs.readFileSync(src, 'utf8'); } catch { content = ''; }
+    return {
+      before: content,
+      after: content,
+      op: 'rename',
+      isDirDelete: false,
+      previewMeta: { oldPath: oldRel, newPath: newRel },
+    };
+  }
   throw new Error(`非变更工具: ${name}`);
 }
 
@@ -1203,6 +1241,12 @@ async function executeTool(name, args, ctx) {
     if (name === 'delete_path') {
       const d = deletePath(root, rel);
       return JSON.stringify({ ok: true, path: d.path });
+    }
+    if (name === 'rename_path') {
+      const oldRel = String(args.old_path || '').replace(/^\/+/, '');
+      const newRel = String(args.new_path || '').replace(/^\/+/, '');
+      const r = renamePath(root, oldRel, newRel);
+      return JSON.stringify({ ok: true, oldPath: r.oldPath, path: r.path, bytes: r.bytes });
     }
     if (name === 'code_index_status' || name === 'code_index_search') {
       const engineering = ctx.extensions?.engineering;
@@ -1828,6 +1872,9 @@ async function runAgentLoop({
   runBudget: runBudgetOpt,
   runtimeCompactController = null,
   onCheckpoint = null,
+  fileCheckpointStore = null,
+  onFileCheckpoint = null,
+  runId = '',
 }) {
   modelBinding = modelBinding ?? extensionsOpt?.modelBinding;
   if (modelBinding != null) {
@@ -1873,6 +1920,48 @@ async function runAgentLoop({
   // 0 = unlimited; otherwise clamp 1..50 for safety when user sets a number
   const unlimited = rawTurns === 0;
   const maxTurns = unlimited ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(50, rawTurns || 8));
+
+  const effectiveFileCheckpointStore = fileCheckpointStore || extensions.fileCheckpointStore || null;
+  const effectiveOnFileCheckpoint = onFileCheckpoint || extensions.onFileCheckpoint || null;
+  let activeFileTx = null;
+  let dirtyPathsCache = null;
+
+  const ensureFileCheckpointBefore = (toolNameArg, toolArgsArg, previewOp) => {
+    if (!hasProject || !effectiveFileCheckpointStore || settings?.fileCheckpointEnabled === false) return null;
+    if (!MUTATING_TOOLS.has(toolNameArg)) return null;
+    try {
+      if (!activeFileTx) {
+        activeFileTx = effectiveFileCheckpointStore.beginTransaction({
+          sessionId: String(sessionKey || ''),
+          runId: String(runId || ''),
+          source: 'agent_turn',
+          label: String(extensions.userPromptText || 'Agent turn').slice(0, 120),
+        });
+      }
+      if (!dirtyPathsCache) {
+        dirtyPathsCache = detectGitDirtyPaths(project.path);
+      }
+      const isRename = toolNameArg === 'rename_path';
+      const targetRel = isRename
+        ? String(toolArgsArg?.new_path || '').replace(/^\/+/, '')
+        : String(toolArgsArg?.path || toolArgsArg?.file || '').replace(/^\/+/, '');
+      const oldRel = isRename ? String(toolArgsArg?.old_path || '').replace(/^\/+/, '') : null;
+      const cpOp = isRename
+        ? 'rename'
+        : toolNameArg === 'delete_path'
+          ? 'delete'
+          : (previewOp === 'create' ? 'create' : 'modify');
+      const dirtyCheckPath = (oldRel || targetRel).replace(/\\/g, '/');
+      return effectiveFileCheckpointStore.recordBefore(activeFileTx.checkpointId, {
+        op: cpOp,
+        path: targetRel,
+        oldPath: oldRel,
+        preExistingDirty: dirtyPathsCache.has(dirtyCheckPath),
+      });
+    } catch {
+      return null;
+    }
+  };
 
   let verifyCmd = !modelBinding && hasProject && settings.verifyBeforeDone !== false
     ? resolveVerifyCommand(project.path, settings)
@@ -2321,6 +2410,7 @@ async function runAgentLoop({
                     });
                   } catch { /* ignore */ }
                 }
+                let cpEntry = null;
                 if (hooksRunner) {
                 /**
                  * Mid-chain Gate₂ (design §5.4): after each Pre allow that rewrites
@@ -2432,6 +2522,7 @@ async function runAgentLoop({
                   hookFlags.skipped = true;
                 } else if (resultStr == null) {
                   // allow — Gate₂ already ran mid-chain for each rewrite
+                  cpEntry = ensureFileCheckpointBefore(name, effectiveArgs, fileOp);
                   resultStr = await executeAllowedTool();
                 }
               } else if (name === 'search_replace' && mutatePreview) {
@@ -2439,6 +2530,7 @@ async function runAgentLoop({
                 try {
                   await validateMutationPath(relPath);
                   assertNotAborted(signal);
+                  cpEntry = ensureFileCheckpointBefore(name, args, fileOp);
                   const w = writeFile(project.path, relPath || '', mutatePreview.after);
                   const replacements = mutatePreview.previewMeta?.replacements ?? 1;
                   resultStr = JSON.stringify({
@@ -2458,6 +2550,7 @@ async function runAgentLoop({
               } else {
                 await validateMutationPath(relPath);
                 assertNotAborted(signal);
+                cpEntry = ensureFileCheckpointBefore(name, args, fileOp);
                   resultStr = await registry.execute(name, args, {
                     ...runCtx,
                     project,
@@ -2466,6 +2559,14 @@ async function runAgentLoop({
                     gate: effectiveGate,
                     onEvent,
                   });
+                }
+                if (cpEntry && activeFileTx && effectiveFileCheckpointStore) {
+                  try {
+                    const cpParsed = JSON.parse(resultStr || '{}');
+                    if (cpParsed.ok !== false && !hookFlags.skipped) {
+                      effectiveFileCheckpointStore.recordAfter(activeFileTx.checkpointId, cpEntry.entryId);
+                    }
+                  } catch { /* ignore */ }
                 }
               }
               if (effectiveOnCheckpoint && (MUTATING_TOOLS.has(name) || name === 'run_terminal' || String(name).startsWith('git_'))) {
@@ -2518,6 +2619,9 @@ async function runAgentLoop({
               }
               if (name === 'delete_path' && parsed.ok) {
                 applied.push({ path: parsed.path, ok: true, bytes: 0, deleted: true });
+              }
+              if (name === 'rename_path' && parsed.ok) {
+                applied.push({ path: parsed.path, oldPath: parsed.oldPath, ok: true, bytes: parsed.bytes, renamed: true });
               }
             }
 
@@ -2732,6 +2836,7 @@ async function runAgentLoop({
         toolsSupported,
         fileChanges,
         agentMode: mode,
+        fileCheckpointId: activeFileTx?.checkpointId || null,
       };
     }
 
@@ -2742,12 +2847,32 @@ async function runAgentLoop({
       applied,
       maxTurns
     );
-    return { content, applied, agentLog, turns: maxTurns, terminalReason: 'max_turns', toolsSupported, fileChanges };
+    return {
+      content,
+      applied,
+      agentLog,
+      turns: maxTurns,
+      terminalReason: 'max_turns',
+      toolsSupported,
+      fileChanges,
+      fileCheckpointId: activeFileTx?.checkpointId || null,
+    };
     } catch (err) {
       stopReason = (err && err.code === 'ABORTED') || signal?.aborted ? 'aborted' : 'error';
       throw err;
     }
   } finally {
+    if (activeFileTx && effectiveFileCheckpointStore) {
+      try {
+        if (stopReason === 'done' || stopReason === 'completed' || stopReason === 'max_turns') {
+          const committed = effectiveFileCheckpointStore.commitTransaction(activeFileTx.checkpointId);
+          effectiveOnFileCheckpoint?.({ type: 'checkpoint:committed', checkpointId: committed.checkpointId, checkpoint: committed });
+        } else {
+          const aborted = effectiveFileCheckpointStore.abortTransaction(activeFileTx.checkpointId, stopReason);
+          effectiveOnFileCheckpoint?.({ type: 'checkpoint:aborted', checkpointId: activeFileTx.checkpointId, reason: stopReason, checkpoint: aborted });
+        }
+      } catch { /* never throw from finally */ }
+    }
     try {
       if (hooksRunner) {
         const reason = signal?.aborted ? 'aborted' : stopReason;

@@ -383,6 +383,35 @@ function deletePath(projectRoot, relPath) {
   return { path: relPath.replace(/\\/g, '/') };
 }
 
+/**
+ * Phase E13: Safe atomic rename within project root.
+ * Rejects path escape, symlinks, missing source, or overwriting an existing target.
+ */
+function renamePath(projectRoot, oldRelPath, newRelPath) {
+  const src = resolveSafe(projectRoot, oldRelPath, 'delete');
+  const dst = resolveSafe(projectRoot, newRelPath, 'write');
+  if (!fs.existsSync(src)) {
+    throw new Error(`源路径不存在: ${oldRelPath}`);
+  }
+  const srcStat = fs.lstatSync(src);
+  if (srcStat.isSymbolicLink()) {
+    throw new Error(`禁止重命名符号链接: ${oldRelPath}`);
+  }
+  if (srcStat.isDirectory()) {
+    throw new Error(`rename_path 仅支持文件重命名: ${oldRelPath}`);
+  }
+  if (fs.existsSync(dst)) {
+    throw new Error(`目标路径已存在，拒绝覆盖: ${newRelPath}`);
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.renameSync(src, dst);
+  return {
+    oldPath: String(oldRelPath).replace(/\\/g, '/'),
+    path: String(newRelPath).replace(/\\/g, '/'),
+    bytes: srcStat.size,
+  };
+}
+
 function parseWriteFences(text) {
   const re = /```(?:write|create|file):([^\n]+)\n([\s\S]*?)```/gi;
   const ops = [];
@@ -453,6 +482,7 @@ module.exports = {
   searchReplace,
   writeFile,
   deletePath,
+  renamePath,
   parseWriteFences,
   stripWriteFences,
   applyWriteFences,

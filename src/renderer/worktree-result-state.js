@@ -7,7 +7,7 @@
 }(function createState() {
   const ID_RE = /^wt_[A-Za-z0-9]{6,80}$/;
   const STATES = new Set([
-    'creating', 'running', 'collecting', 'ready', 'collect_failed', 'oversize',
+    'creating', 'running', 'collecting', 'ready', 'partially_applied', 'collect_failed', 'oversize',
     'conflict', 'applying', 'apply_uncertain', 'applied_cleanup_pending',
     'discarded_cleanup_pending', 'pr_preparing', 'pr_committing', 'pr_pushing',
     'pr_creating', 'pr_failed', 'pr_cleanup_pending', 'pr_created',
@@ -104,6 +104,18 @@
       prDraftTitle: trim(raw.prDraftTitle, 300),
       prDraftBody: trim(raw.prDraftBody, 10000),
       canApply: raw.canApply === true,
+      canPartialApply: raw.canPartialApply === true,
+      canResolveConflicts: raw.canResolveConflicts === true,
+      baseDirty: raw.baseDirty === true,
+      baseSnapshotCommit: /^[a-f0-9]{40}$/i.test(String(raw.baseSnapshotCommit || '')) ? String(raw.baseSnapshotCommit).toLowerCase() : null,
+      baseDirtyFiles: Array.isArray(raw.baseDirtyFiles) ? raw.baseDirtyFiles.map((s) => String(s)).slice(0, MAX_FILES) : [],
+      appliedFiles: Array.isArray(raw.appliedFiles) ? raw.appliedFiles.map((s) => String(s)).slice(0, MAX_FILES) : [],
+      discardedFiles: Array.isArray(raw.discardedFiles) ? raw.discardedFiles.map((s) => String(s)).slice(0, MAX_FILES) : [],
+      appliedHunks: raw.appliedHunks && typeof raw.appliedHunks === 'object' ? raw.appliedHunks : {},
+      discardedHunks: raw.discardedHunks && typeof raw.discardedHunks === 'object' ? raw.discardedHunks : {},
+      conflictFiles: Array.isArray(raw.conflictFiles) ? raw.conflictFiles.slice(0, MAX_FILES) : [],
+      partialVerifyStatus: ['none', 'passed', 'failed'].includes(raw.partialVerifyStatus) ? raw.partialVerifyStatus : 'none',
+      lastCheckpointId: raw.lastCheckpointId ? trim(raw.lastCheckpointId, 80) : null,
       canDiscard: raw.canDiscard === true,
       canRetryCollect: raw.canRetryCollect === true,
       canCleanup: raw.canCleanup === true,

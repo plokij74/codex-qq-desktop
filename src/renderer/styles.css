@@ -2189,3 +2189,26 @@ html, body {
 .e12-archive-head { font-size: 12px; margin-bottom: 4px; }
 .e12-archive-summary { font-size: 12px; color: #334; margin-bottom: 6px; white-space: pre-wrap; }
 .e12-archive-ops { display: flex; gap: 6px; }
+
+/* Phase E13 File Checkpoint Undo & Granular Worktree Apply UI */
+.e13-modal-card { width: min(760px, 94vw); max-height: 85vh; display: flex; flex-direction: column; }
+.e13-modal-card .modal-body { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.e13-cp-list, .e13-list, .e13-wt-files { display: flex; flex-direction: column; gap: 8px; }
+.e13-cp-card, .e13-file-block { padding: 8px; border: 1px solid #d4e0ec; border-radius: 6px; background: #f9fcff; }
+.e13-cp-card.is-highlight { border-color: #2f74c0; background: #ebf3fc; }
+.e13-cp-head, .e13-wt-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.e13-cp-meta { font-size: 11px; margin: 4px 0 6px; }
+.e13-cp-actions, .e13-conflict-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.e13-tag { display: inline-block; padding: 1px 6px; font-size: 11px; border-radius: 999px; background: #e8f1fb; color: #1f4f80; border: 1px solid #c3d8ef; }
+.e13-tag.is-ok { background: #e7f6ec; color: #1a6634; border-color: #b5e0c2; }
+.e13-tag.is-warn { background: #fff9e6; color: #7a5200; border-color: #e6c665; }
+.e13-tag.is-error { background: #fdecec; color: #9c1c1c; border-color: #e59898; }
+.e13-warn { padding: 6px 8px; border-radius: 4px; background: #fff9e6; border: 1px solid #e6c665; color: #7a5200; font-size: 12px; }
+.e13-conflict-box { padding: 8px; border-radius: 4px; background: #fdecec; border: 1px solid #e59898; color: #8b1e1e; font-size: 12px; }
+.e13-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-bottom: 1px solid #eef2f6; font-size: 12px; }
+.e13-op { font-family: Consolas, monospace; font-size: 11px; color: #556; min-width: 52px; }
+.e13-path { flex: 1; font-family: Consolas, monospace; word-break: break-all; }
+.e13-check { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.e13-hunks { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-left: 14px; }
+.e13-hunk { border-left: 2px solid #c3d8ef; padding-left: 8px; }
+.e13-hunk-code { margin: 4px 0 0; padding: 6px; background: #f3f6fa; border-radius: 4px; font-size: 11px; overflow-x: auto; max-height: 180px; }

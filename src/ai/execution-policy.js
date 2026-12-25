@@ -77,15 +77,18 @@ function evaluateToolExecution(toolName, args = {}, context = {}) {
   }
 
   // 1. Filesystem path tools
-  const fsPathTools = ['read_file', 'write_file', 'search_replace', 'delete_path', 'list_dir'];
+  const fsPathTools = ['read_file', 'write_file', 'search_replace', 'delete_path', 'rename_path', 'list_dir'];
   if (fsPathTools.includes(toolName)) {
-    const targetPath = args.path || args.dir || args.targetPath || '.';
+    const targetPath = args.path || args.new_path || args.dir || args.targetPath || '.';
     if (projectRoot) {
       try {
-        const mode = (toolName === 'write_file' || toolName === 'search_replace')
+        const mode = (toolName === 'write_file' || toolName === 'search_replace' || toolName === 'rename_path')
           ? 'write'
           : (toolName === 'delete_path' ? 'delete' : 'read');
         verifyPathSandbox(projectRoot, targetPath, { mode });
+        if (toolName === 'rename_path' && args.old_path) {
+          verifyPathSandbox(projectRoot, args.old_path, { mode: 'delete' });
+        }
       } catch (err) {
         return {
           allowed: false,

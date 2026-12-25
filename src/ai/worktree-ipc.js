@@ -14,7 +14,7 @@ function senderId(event) {
   return Number.isInteger(value) && value >= 0 ? value : null;
 }
 
-function createWorktreeIpcHandlers({ manager, isBusy, withMutation, openPath, openExternal, checkWorkflowGate, authorizeSender, inspectProjectRoot, validateProjectRoot } = {}) {
+function createWorktreeIpcHandlers({ manager, isBusy, withMutation, openPath, openExternal, checkWorkflowGate, authorizeSender, inspectProjectRoot, validateProjectRoot, getFileCheckpointStore, runPartialVerify } = {}) {
   if (!manager) throw new Error('worktree IPC requires manager');
   const bindingsBySender = new Map();
 
@@ -222,6 +222,56 @@ function createWorktreeIpcHandlers({ manager, isBusy, withMutation, openPath, op
     list,
     get,
     apply: (event, payload) => mutate(event, payload, 'apply', 'apply'),
+    inspectPatch: async (event, payload = {}) => {
+      const args = resultArgs(event, payload);
+      if (!args || typeof manager.inspectPatch !== 'function') return ipcError('RESULT_NOT_FOUND', '隔离结果不存在');
+      return manager.inspectPatch(args);
+    },
+    applyPartial: async (event, payload = {}) => {
+      const args = resultArgs(event, payload);
+      if (!args || typeof manager.applyPartial !== 'function') return ipcError('RESULT_NOT_FOUND', '隔离结果不存在');
+      const cpStore = typeof getFileCheckpointStore === 'function' ? getFileCheckpointStore(args.projectPath) : null;
+      return guardedMutation(event, payload, 'apply', () => manager.applyPartial({
+        ...args,
+        files: Array.isArray(payload.files) ? payload.files : null,
+        hunks: payload.hunks && typeof payload.hunks === 'object' ? payload.hunks : null,
+        strategy: payload.strategy === 'strict' ? 'strict' : '3way',
+        confirmed: payload.confirmed === true,
+        fileCheckpointStore: cpStore,
+      }));
+    },
+    discardPartial: async (event, payload = {}) => {
+      const args = resultArgs(event, payload);
+      if (!args || typeof manager.discardPartial !== 'function') return ipcError('RESULT_NOT_FOUND', '隔离结果不存在');
+      return guardedMutation(event, payload, null, () => manager.discardPartial({
+        ...args,
+        files: Array.isArray(payload.files) ? payload.files : null,
+        hunks: payload.hunks && typeof payload.hunks === 'object' ? payload.hunks : null,
+      }));
+    },
+    resolveConflict: async (event, payload = {}) => {
+      const args = resultArgs(event, payload);
+      if (!args || typeof manager.resolveConflict !== 'function') return ipcError('RESULT_NOT_FOUND', '隔离结果不存在');
+      const cpStore = typeof getFileCheckpointStore === 'function' ? getFileCheckpointStore(args.projectPath) : null;
+      return guardedMutation(event, payload, null, () => manager.resolveConflict({
+        ...args,
+        filePath: String(payload.filePath || ''),
+        strategy: String(payload.strategy || ''),
+        manualContent: payload.manualContent != null ? String(payload.manualContent) : null,
+        confirmed: payload.confirmed === true,
+        fileCheckpointStore: cpStore,
+      }));
+    },
+    verifyPartial: async (event, payload = {}) => {
+      const args = resultArgs(event, payload);
+      if (!args || typeof manager.verifyPartial !== 'function') return ipcError('RESULT_NOT_FOUND', '隔离结果不存在');
+      return guardedMutation(event, payload, null, () => manager.verifyPartial({
+        ...args,
+        runVerify: typeof runPartialVerify === 'function'
+          ? (ctx) => runPartialVerify(event, { ...ctx, projectBindingId: payload.projectBindingId, profileId: payload.profileId })
+          : null,
+      }));
+    },
     discard: (event, payload) => mutate(event, payload, 'discard'),
     retryCollect: (event, payload) => mutate(event, payload, 'retryCollect'),
     cleanup: (event, payload) => mutate(event, payload, 'cleanup'),

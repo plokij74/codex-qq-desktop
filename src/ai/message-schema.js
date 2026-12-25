@@ -449,6 +449,7 @@ function createMessageV2(roleOrOpts = {}, contentOrParts = null, extraOpts = {})
     content: opts.content != null ? String(opts.content) : extractTextFromParts(parts),
     applied: Boolean(opts.applied),
     fileChanges: Array.isArray(opts.fileChanges) ? opts.fileChanges.slice() : [],
+    fileCheckpointId: typeof opts.fileCheckpointId === 'string' && opts.fileCheckpointId ? opts.fileCheckpointId : undefined,
     error: Boolean(opts.error),
     errorMessage: opts.errorMessage ? String(opts.errorMessage) : null,
     aborted: Boolean(opts.aborted),
@@ -680,6 +681,7 @@ function projectToStorageJson(msg) {
     content: normalized.content, // legacy fallback
     applied: normalized.applied,
     fileChanges: stripSecrets(normalized.fileChanges || []),
+    ...(normalized.fileCheckpointId ? { fileCheckpointId: normalized.fileCheckpointId } : {}),
     error: normalized.error,
     errorMessage: normalized.errorMessage,
     aborted: normalized.aborted,

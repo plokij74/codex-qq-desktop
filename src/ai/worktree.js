@@ -18,6 +18,13 @@ const {
   isUnresolved,
 } = require('./worktree-state');
 const { createGithubCli } = require('./github-cli');
+const {
+  parseGitPatch,
+  buildSubsetPatch,
+  applyHunksToText,
+  threeWayMergeText,
+  resolveConflictText,
+} = require('./patch-hunk-engine');
 
 const GIT_TIMEOUT_MS = 60000;
 const PATCH_DIFF_ARGS = Object.freeze([
@@ -505,8 +512,9 @@ async function worktreeRegistration(checkout, repoRoot) {
 }
 
 async function validateWorktreeMetadata(result, repo) {
+  const expectedBase = effectiveBaseCommit(result.marker);
   const record = (await worktreeRecords(repo.repoRoot)).find((entry) => samePath(entry.path, result.checkout));
-  if (!record || record.head !== result.marker.baseHead || !record.detached || !record.locked) {
+  if (!record || record.head !== expectedBase || !record.detached || !record.locked) {
     throw Object.assign(new Error('隔离 worktree 注册、HEAD 或锁状态已变化'), { code: 'GIT_METADATA_CHANGED' });
   }
   const [head, top, gitDir, common] = await Promise.all([
@@ -521,7 +529,7 @@ async function validateWorktreeMetadata(result, repo) {
   const resolveGitPath = (value) => path.isAbsolute(value) ? path.resolve(value) : path.resolve(result.checkout, value);
   const actualGitDir = resolveGitPath(gitDir.stdout.toString('utf8').trim());
   const actualCommon = resolveGitPath(common.stdout.toString('utf8').trim());
-  if (head.stdout.toString('utf8').trim().toLowerCase() !== result.marker.baseHead
+  if (head.stdout.toString('utf8').trim().toLowerCase() !== expectedBase
     || !samePath(top.stdout.toString('utf8').trim(), result.checkout)
     || !samePath(actualGitDir, result.marker.worktreeGitDir)
     || !samePath(actualCommon, repo.commonDir)) {
@@ -587,6 +595,72 @@ async function withTemporaryIndex(repoRoot, errorCode, fn) {
   }
 }
 
+function effectiveBaseCommit(marker) {
+  return (marker && marker.baseSnapshotCommit) ? marker.baseSnapshotCommit : (marker?.baseHead || '');
+}
+
+async function captureDirtyBaseSnapshot(repoRoot, baseHead) {
+  const statusRes = await git(repoRoot, ['status', '--porcelain=v1', '-z']);
+  if (!statusRes.ok) {
+    throw Object.assign(new Error(statusRes.error || '无法读取脏工作区状态'), { code: 'DIRTY_BASE_CAPTURE_FAILED' });
+  }
+  const rawTokens = statusRes.stdout.toString('utf8').split('\0');
+  const baseDirtyFiles = [];
+  for (let i = 0; i < rawTokens.length; i += 1) {
+    const entry = rawTokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const rel = entry.slice(3).replace(/\\/g, '/');
+    if (xy[0] === 'R' || xy[0] === 'C') i += 1;
+    if (!rel || rel.startsWith('/') || /(^|\/)\.\.(?:\/|$)/.test(rel)) continue;
+    const abs = path.join(repoRoot, rel);
+    let sha256 = null;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isFile() && st.size <= 16 * 1024 * 1024) {
+        sha256 = hashBytes(fs.readFileSync(abs));
+      }
+    } catch { /* deleted or unreadable */ }
+    baseDirtyFiles.push({ path: rel, status: xy.trim() || 'M', sha256 });
+    if (baseDirtyFiles.length >= FILE_SUMMARY_LIMIT) break;
+  }
+
+  // Build dangling snapshot commit via temporary GIT_INDEX_FILE (never touches main .git/index)
+  const baseDirtyTree = await withTemporaryIndex(repoRoot, 'DIRTY_BASE_CAPTURE_FAILED', async (env) => {
+    const read = await git(repoRoot, ['read-tree', baseHead], { env });
+    if (!read.ok) throw Object.assign(new Error(read.error || '无法初始化脏基线临时 index'), { code: 'DIRTY_BASE_CAPTURE_FAILED' });
+    const add = await git(repoRoot, ['--literal-pathspecs', 'add', '-A', '--', '.'], { env });
+    if (!add.ok) throw Object.assign(new Error(add.error || '无法捕获脏工作区快照'), { code: 'DIRTY_BASE_CAPTURE_FAILED' });
+    return writeTree(repoRoot, env, 'DIRTY_BASE_CAPTURE_FAILED');
+  });
+
+  const commitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || 'codex-qq-desktop',
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || 'codex-qq@local',
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || 'codex-qq-desktop',
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || 'codex-qq@local',
+  };
+  const committed = await git(
+    repoRoot,
+    ['commit-tree', baseDirtyTree, '-p', baseHead, '-m', 'codex-qq dirty base snapshot'],
+    { env: commitEnv },
+  );
+  if (!committed.ok) {
+    throw Object.assign(new Error(committed.error || '无法创建脏基线快照提交'), { code: 'DIRTY_BASE_CAPTURE_FAILED' });
+  }
+  const baseSnapshotCommit = committed.stdout.toString('utf8').trim().toLowerCase();
+  if (!/^[a-f0-9]{40}$/.test(baseSnapshotCommit)) {
+    throw Object.assign(new Error('脏基线快照提交 SHA 无效'), { code: 'DIRTY_BASE_CAPTURE_FAILED' });
+  }
+  return {
+    baseDirty: true,
+    baseSnapshotCommit,
+    baseDirtyTree,
+    baseDirtyFiles,
+  };
+}
+
 async function replayPatchTree(repoRoot, baseHead, patchPath, errorCode = 'PATCH_INVALID') {
   return withTemporaryIndex(repoRoot, errorCode, async (env) => {
     const read = await git(repoRoot, ['read-tree', baseHead], { env });
@@ -606,7 +680,7 @@ async function canonicalPatchFor(result, repo) {
   if (!nameStatus.ok) throw Object.assign(new Error(nameStatus.error || '无法重新生成变更清单'), { code: 'PATCH_INVALID' });
   const files = parseNameStatus(nameStatus.stdout, repo.projectRel);
   const expectedTree = await writeTree(result.checkout, undefined, 'PATCH_INVALID');
-  const replayedTree = await replayPatchTree(repo.repoRoot, result.marker.baseHead, result.patch);
+  const replayedTree = await replayPatchTree(repo.repoRoot, effectiveBaseCommit(result.marker), result.patch);
   if (replayedTree !== expectedTree) {
     throw Object.assign(new Error('隔离补丁重放结果与 worktree index 不一致'), { code: 'PATCH_INVALID' });
   }
@@ -717,7 +791,7 @@ function createWorktreeManager(opts = {}) {
       }
       let summary = publicSummary(marker);
       if (summary?.deliveryKind === 'github_pr_update') summary.canApply = summary.canApply && repo.baseHead === marker.baseHead;
-      if (summary && ['ready', 'conflict'].includes(marker.state)) {
+      if (summary && ['ready', 'partially_applied', 'conflict'].includes(marker.state)) {
         try {
           await validateReadyResult(result, repo);
         } catch (err) {
@@ -870,7 +944,7 @@ function createWorktreeManager(opts = {}) {
     return listed.ok ? { ...listed, recovered, warnings: [...(listed.warnings || []), ...warnings] } : listed;
   }
 
-  async function createInternal({ project, sessionId, subagentId, goal, baseHead, baseKind = 'local_head', originKind = 'default', remoteCiRef, reviewRef, auditRepairRef, recheckRepairRef, deliveryKind = 'default' }) {
+  async function createInternal({ project, sessionId, subagentId, goal, baseHead, baseKind = 'local_head', originKind = 'default', remoteCiRef, reviewRef, auditRepairRef, recheckRepairRef, deliveryKind = 'default', allowDirtyBase = false }) {
     let repo;
     try { repo = await resolveRepo(project?.path); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
     return withProjectLock(repo.projectIdentity, async () => {
@@ -888,7 +962,10 @@ function createWorktreeManager(opts = {}) {
         } catch (err) {
           return worktreeError(err.code || 'PATCH_INVALID', err.message);
         }
-        if (!await statusIsClean(repo.repoRoot)) return worktreeError('DIRTY_BASE', 'Git 工作区存在未提交变更，无法创建隔离任务');
+        const clean = await statusIsClean(repo.repoRoot);
+        if (!clean && (!allowDirtyBase || originKind !== 'default')) {
+          return worktreeError('DIRTY_BASE', 'Git 工作区存在未提交变更，无法创建隔离任务');
+        }
         const existing = await listResultRoots(repo.projectRoot);
         let unresolved = 0;
         for (const root of existing) {
@@ -911,6 +988,11 @@ function createWorktreeManager(opts = {}) {
         if (!/^[a-f0-9]{40}$/.test(requestedBase)) return worktreeError('WORKTREE_CREATE_FAILED', '隔离基线 commit 无效');
         const commit = await git(repo.repoRoot, ['cat-file', '-e', `${requestedBase}^{commit}`]);
         if (!commit.ok) return worktreeError('WORKTREE_CREATE_FAILED', '隔离基线 commit 不存在');
+        let dirtyBase = null;
+        if (!clean && allowDirtyBase && originKind === 'default') {
+          dirtyBase = await captureDirtyBaseSnapshot(repo.repoRoot, requestedBase);
+        }
+        const checkoutBase = dirtyBase ? dirtyBase.baseSnapshotCommit : requestedBase;
         const marker = createMarker({
           id,
           sessionId: String(sessionId || ''),
@@ -923,6 +1005,12 @@ function createWorktreeManager(opts = {}) {
           baseHead: requestedBase,
           baseKind,
           originKind,
+          ...(dirtyBase ? {
+            baseDirty: true,
+            baseSnapshotCommit: dirtyBase.baseSnapshotCommit,
+            baseDirtyTree: dirtyBase.baseDirtyTree,
+            baseDirtyFiles: dirtyBase.baseDirtyFiles,
+          } : {}),
           ...(remoteCiRef ? { remoteCiRef } : {}),
           ...(reviewRef ? { reviewRef } : {}),
           ...(auditRepairRef ? { auditRepairRef } : {}),
@@ -933,7 +1021,7 @@ function createWorktreeManager(opts = {}) {
         if (!marker) return worktreeError('PATH_UNSAFE', '无法创建 worktree marker');
         await writeMarker(resultRoot, marker);
         const added = await git(repo.repoRoot, [
-          'worktree', 'add', '--detach', '--lock', '--reason', `codex-qq:${id}`, checkout, requestedBase,
+          'worktree', 'add', '--detach', '--lock', '--reason', `codex-qq:${id}`, checkout, checkoutBase,
         ]);
         if (!added.ok) {
           const current = await resultById(repo.projectRoot, id);
@@ -1063,7 +1151,7 @@ function createWorktreeManager(opts = {}) {
         }
         const patchPath = path.join(result.root, 'result.patch');
         await atomicWrite(patchPath, patch.stdout, async (tempPatchPath) => {
-          const replayedTree = await replayPatchTree(repo.repoRoot, result.marker.baseHead, tempPatchPath);
+          const replayedTree = await replayPatchTree(repo.repoRoot, effectiveBaseCommit(result.marker), tempPatchPath);
           if (replayedTree !== expectedTree) {
             throw Object.assign(new Error('隔离补丁无法精确重放为 worktree index'), { code: 'PATCH_INVALID' });
           }
@@ -1095,7 +1183,7 @@ function createWorktreeManager(opts = {}) {
     // Keep this recovery path inside the D5 manager so validation can never
     // leave tracked/index changes in the repair checkout or touch the main tree.
     await validateWorktreeMetadata(result, repo);
-    const reset = await git(result.checkout, ['reset', '--hard', result.marker.baseHead]);
+    const reset = await git(result.checkout, ['reset', '--hard', effectiveBaseCommit(result.marker)]);
     if (!reset.ok) throw Object.assign(new Error(reset.error || '无法恢复隔离 worktree 基线'), { code: 'REPAIR_PATCH_CHANGED' });
     const clean = await git(result.checkout, ['clean', '-fd', '--', '.']);
     if (!clean.ok) throw Object.assign(new Error(clean.error || '无法清理验证临时文件'), { code: 'REPAIR_PATCH_CHANGED' });
@@ -1375,7 +1463,7 @@ function createWorktreeManager(opts = {}) {
     if (bytes.length !== result.marker.patchBytes || hashBytes(bytes) !== result.marker.patchSha256) {
       throw Object.assign(new Error('隔离补丁校验失败'), { code: 'PATCH_INVALID' });
     }
-    const replayedTree = await replayPatchTree(repo.repoRoot, result.marker.baseHead, result.patch);
+    const replayedTree = await replayPatchTree(repo.repoRoot, effectiveBaseCommit(result.marker), result.patch);
     if (replayedTree !== result.marker.expectedTree) {
       throw Object.assign(new Error('隔离补丁重放结果不一致'), { code: 'PATCH_INVALID' });
     }
@@ -1864,13 +1952,555 @@ function createWorktreeManager(opts = {}) {
         return worktreeError('PR_CHECKS_FAILED', 'checks 尚未全部通过，不能合并');
       }
       if (!/^[a-f0-9]{40}$/i.test(before.pr.headSha || '')) return worktreeError('PR_HEAD_CHANGED', '无法确认 PR head SHA');
-      const result = await github.mergePr({ repoRoot: repo.repoRoot, host: context.remote.host, owner: context.remote.owner, repo: context.remote.repo, number: target.number, method, headSha: before.pr.headSha });
-      return { ...result, action: `merge:${method}`, verify: (pr) => pr.state === 'MERGED' };
+    const result = await github.mergePr({ repoRoot: repo.repoRoot, host: context.remote.host, owner: context.remote.owner, repo: context.remote.repo, number: target.number, method, headSha: before.pr.headSha });
+    return { ...result, action: `merge:${method}`, verify: (pr) => pr.state === 'MERGED' };
+    });
+  }
+
+  // =========================================================================
+  // Phase E13 (G23): Granular File / Hunk Inspect, Apply, Discard, Conflict, Verify
+  // =========================================================================
+
+  function toRepoRelative(repo, filePath) {
+    const clean = String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!clean || clean.startsWith('/') || /(^|\/)\.\.(?:\/|$)/.test(clean)) return null;
+    if (!repo.projectRel || repo.projectRel === '.') return clean;
+    if (clean.startsWith(`${repo.projectRel}/`)) return clean;
+    return `${repo.projectRel}/${clean}`;
+  }
+
+  async function readBaseFileText(repoRoot, baseCommit, repoRelPath) {
+    const res = await git(repoRoot, ['show', `${baseCommit}:${repoRelPath}`], { allowNonZero: true });
+    if (!res.ok || res.code !== 0) return '';
+    return res.stdout.toString('utf8');
+  }
+
+  function allPatchFilesSettled(parsedFiles, appliedFiles, discardedFiles, conflictFiles) {
+    if (conflictFiles.some((c) => c.status !== 'resolved')) return false;
+    const settled = new Set([...appliedFiles, ...discardedFiles]);
+    return parsedFiles.length > 0 && parsedFiles.every((f) => settled.has(f.path));
+  }
+
+  async function inspectPatch({ projectPath, resultId }) {
+    let repo;
+    try { repo = await resolveRepo(projectPath); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
+    const result = await resultById(repo.projectRoot, resultId);
+    if (!result || result.marker.projectIdentity !== repo.projectIdentity) return worktreeError('RESULT_NOT_FOUND', '隔离结果不存在');
+    if (!['ready', 'partially_applied', 'conflict', 'applied_cleanup_pending'].includes(result.marker.state)) {
+      return worktreeError('PATCH_INVALID', '当前隔离结果不可检视补丁');
+    }
+    try {
+      const { bytes } = await validateReadyResult(result, repo);
+      const parsed = parseGitPatch(bytes.toString('utf8'));
+      const appliedSet = new Set(result.marker.appliedFiles || []);
+      const discardedSet = new Set(result.marker.discardedFiles || []);
+      const appliedHunks = result.marker.appliedHunks || {};
+      const discardedHunks = result.marker.discardedHunks || {};
+      const conflictMap = new Map((result.marker.conflictFiles || []).map((c) => [c.path, c]));
+      const dirtySet = new Set((result.marker.baseDirtyFiles || []).map((d) => d.path));
+
+      const files = parsed.map((f) => {
+        const aHunks = new Set(appliedHunks[f.path] || []);
+        const dHunks = new Set(discardedHunks[f.path] || []);
+        const conf = conflictMap.get(f.path) || null;
+        return {
+          path: f.path,
+          oldPath: f.oldPath,
+          newPath: f.newPath,
+          status: f.status,
+          isBinary: f.isBinary,
+          additions: f.additions,
+          deletions: f.deletions,
+          applied: appliedSet.has(f.path),
+          discarded: discardedSet.has(f.path),
+          conflict: conf,
+          baseDirty: dirtySet.has(f.path),
+          hunks: f.hunks.map((h) => ({
+            hunkId: h.hunkId,
+            header: h.header,
+            oldStart: h.oldStart,
+            oldCount: h.oldCount,
+            newStart: h.newStart,
+            newCount: h.newCount,
+            contextHeader: h.contextHeader,
+            additions: h.additions,
+            deletions: h.deletions,
+            lines: h.lines,
+            applied: appliedSet.has(f.path) || aHunks.has(h.hunkId),
+            discarded: discardedSet.has(f.path) || dHunks.has(h.hunkId),
+          })),
+        };
+      });
+      return { ok: true, result: publicSummary(result.marker), files };
+    } catch (err) {
+      return worktreeError(err.code || 'PATCH_INVALID', err.message || '解析隔离补丁失败');
+    }
+  }
+
+  async function applyPartial({
+    projectPath,
+    resultId,
+    files = null,
+    hunks = null,
+    strategy = '3way',
+    confirmed = false,
+    keepWorktree = false,
+    fileCheckpointStore = null,
+    sessionId = '',
+  } = {}) {
+    if (confirmed !== true) {
+      return worktreeError('CONFIRMATION_REQUIRED', '细粒度应用必须经过用户显式确认');
+    }
+    let repo;
+    try { repo = await resolveRepo(projectPath); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
+    return withProjectLock(repo.projectIdentity, async () => {
+      const result = await resultById(repo.projectRoot, resultId);
+      if (!result || result.marker.projectIdentity !== repo.projectIdentity) return worktreeError('RESULT_NOT_FOUND', '隔离结果不存在');
+      if (!['ready', 'partially_applied', 'conflict'].includes(result.marker.state)) {
+        return worktreeError('PATCH_INVALID', '当前隔离结果不能应用');
+      }
+      try {
+        const { bytes } = await validateReadyResult(result, repo);
+        const parsed = parseGitPatch(bytes.toString('utf8'));
+        const effectiveBase = effectiveBaseCommit(result.marker);
+
+        const appliedFilesSet = new Set(result.marker.appliedFiles || []);
+        const discardedFilesSet = new Set(result.marker.discardedFiles || []);
+        const appliedHunksMap = { ...(result.marker.appliedHunks || {}) };
+        const discardedHunksMap = { ...(result.marker.discardedHunks || {}) };
+        const conflictMap = new Map((result.marker.conflictFiles || []).map((c) => [c.path, { ...c }]));
+
+        const hasExplicitFiles = Array.isArray(files) && files.length > 0;
+        const hasExplicitHunks = hunks && typeof hunks === 'object' && Object.keys(hunks).length > 0;
+        const wantedFileSet = new Set(
+          hasExplicitFiles
+            ? files.map((p) => String(p).replace(/\\/g, '/'))
+            : (hasExplicitHunks ? [] : parsed.filter((f) => !appliedFilesSet.has(f.path) && !discardedFilesSet.has(f.path)).map((f) => f.path)),
+        );
+        const wantedHunksMap = hasExplicitHunks ? hunks : {};
+
+        const targetFiles = parsed.filter((f) => wantedFileSet.has(f.path) || (Array.isArray(wantedHunksMap[f.path]) && wantedHunksMap[f.path].length > 0));
+        if (targetFiles.length === 0) {
+          return worktreeError('NOTHING_SELECTED', '未选择任何可应用的文件或 Hunk');
+        }
+
+        // Validate hunk selection on binary files early
+        for (const f of targetFiles) {
+          if (Array.isArray(wantedHunksMap[f.path]) && wantedHunksMap[f.path].length > 0 && (f.isBinary || f.hunks.length === 0)) {
+            return worktreeError('HUNK_NOT_SUPPORTED', `文件 ${f.path} 不支持 Hunk 级部分应用`);
+          }
+        }
+
+        await validateAffectedParents(repo.repoRoot, targetFiles.map((f) => ({ path: f.path, oldPath: f.oldPath, status: f.status })));
+
+        // Open optional FileCheckpoint transaction before mutating main workspace
+        let cpTx = null;
+        const cpEntries = new Map();
+        if (fileCheckpointStore) {
+          cpTx = fileCheckpointStore.beginTransaction({
+            sessionId: String(sessionId || result.marker.sessionId || ''),
+            source: 'worktree_apply',
+            label: `应用隔离改动 (${result.marker.id})`,
+          });
+        }
+
+        const newlyAppliedFiles = [];
+        const newlyAppliedHunks = {};
+        const newConflicts = [];
+
+        try {
+          for (const f of targetFiles) {
+            const relToRepo = toRepoRelative(repo, f.path);
+            if (!relToRepo) throw Object.assign(new Error(`非法路径: ${f.path}`), { code: 'PATH_UNSAFE' });
+            const absTarget = path.join(repo.repoRoot, relToRepo);
+            const relToProject = path.relative(repo.projectRoot, absTarget).replace(/\\/g, '/');
+            const wantedHunkIds = Array.isArray(wantedHunksMap[f.path]) && wantedHunksMap[f.path].length > 0
+              ? wantedHunksMap[f.path]
+              : null;
+            const isWholeFile = !wantedHunkIds || wantedHunkIds.length === f.hunks.length;
+
+            if (cpTx && relToProject && !relToProject.startsWith('..')) {
+              const op = f.status === 'A' ? 'create' : (f.status === 'D' ? 'delete' : (f.status === 'R' ? 'rename' : 'modify'));
+              const oldRelToProject = f.status === 'R' && f.oldPath
+                ? path.relative(repo.projectRoot, path.join(repo.repoRoot, toRepoRelative(repo, f.oldPath))).replace(/\\/g, '/')
+                : null;
+              const ent = fileCheckpointStore.recordBefore(cpTx.checkpointId, {
+                op,
+                path: relToProject,
+                oldPath: oldRelToProject,
+                preExistingDirty: (result.marker.baseDirtyFiles || []).some((d) => d.path === f.path),
+              });
+              cpEntries.set(f.path, ent.entryId);
+            }
+
+            // Binary or rename: apply whole file section via git apply (never touches main .git/index)
+            if (f.isBinary || f.status === 'R') {
+              const subset = buildSubsetPatch([f], { files: [f.path] });
+              if (!subset.ok) throw Object.assign(new Error(subset.error), { code: subset.code });
+              const tmpPatch = path.join(result.root, `partial_${Date.now()}_${Math.random().toString(16).slice(2, 8)}.patch`);
+              await fsp.writeFile(tmpPatch, subset.patchText, 'utf8');
+              try {
+                const chk = await git(repo.repoRoot, ['apply', '--check', '--binary', tmpPatch], { allowNonZero: true });
+                if (!chk.ok || chk.code !== 0) {
+                  const cObj = { path: f.path, conflictCount: 1, status: 'unresolved' };
+                  conflictMap.set(f.path, cObj);
+                  newConflicts.push(cObj);
+                } else {
+                  const app = await git(repo.repoRoot, ['apply', '--binary', tmpPatch], { allowNonZero: true });
+                  if (!app.ok || app.code !== 0) {
+                    const cObj = { path: f.path, conflictCount: 1, status: 'unresolved' };
+                    conflictMap.set(f.path, cObj);
+                    newConflicts.push(cObj);
+                  } else {
+                    appliedFilesSet.add(f.path);
+                    newlyAppliedFiles.push(f.path);
+                    conflictMap.delete(f.path);
+                  }
+                }
+              } finally {
+                try { await fsp.unlink(tmpPatch); } catch { /* ignore */ }
+              }
+              continue;
+            }
+
+            // Text file: compute base, ours, theirs and run direct or 3-way merge
+            const baseText = f.status === 'A' ? '' : await readBaseFileText(repo.repoRoot, effectiveBase, relToRepo);
+            const existsOurs = fs.existsSync(absTarget);
+            const oursText = existsOurs ? await fsp.readFile(absTarget, 'utf8') : '';
+            const pickedHunks = wantedHunkIds
+              ? f.hunks.filter((h) => wantedHunkIds.includes(h.hunkId))
+              : f.hunks;
+
+            if (f.status === 'D' && isWholeFile) {
+              if (oursText === baseText) {
+                if (existsOurs) await fsp.unlink(absTarget);
+                appliedFilesSet.add(f.path);
+                newlyAppliedFiles.push(f.path);
+                conflictMap.delete(f.path);
+              } else if (strategy === 'strict') {
+                const cObj = { path: f.path, conflictCount: 1, status: 'unresolved' };
+                conflictMap.set(f.path, cObj);
+                newConflicts.push(cObj);
+              } else {
+                const merged = threeWayMergeText(baseText, oursText, '');
+                await fsp.mkdir(path.dirname(absTarget), { recursive: true });
+                await fsp.writeFile(absTarget, merged.mergedText, 'utf8');
+                if (merged.hasConflicts) {
+                  const cObj = { path: f.path, conflictCount: merged.conflictCount, status: 'unresolved' };
+                  conflictMap.set(f.path, cObj);
+                  newConflicts.push(cObj);
+                } else {
+                  appliedFilesSet.add(f.path);
+                  newlyAppliedFiles.push(f.path);
+                  conflictMap.delete(f.path);
+                }
+              }
+              continue;
+            }
+
+            const theirsRes = applyHunksToText(baseText, pickedHunks);
+            if (!theirsRes.ok) {
+              const cObj = { path: f.path, conflictCount: 1, status: 'unresolved' };
+              conflictMap.set(f.path, cObj);
+              newConflicts.push(cObj);
+              continue;
+            }
+            const theirsText = theirsRes.text;
+
+            let finalText = theirsText;
+            let hasConflicts = false;
+            let conflictCount = 0;
+            if (oursText !== baseText) {
+              if (strategy === 'strict') {
+                const cObj = { path: f.path, conflictCount: 1, status: 'unresolved' };
+                conflictMap.set(f.path, cObj);
+                newConflicts.push(cObj);
+                continue;
+              }
+              const merged = threeWayMergeText(baseText, oursText, theirsText);
+              finalText = merged.mergedText;
+              hasConflicts = merged.hasConflicts;
+              conflictCount = merged.conflictCount;
+            }
+
+            await fsp.mkdir(path.dirname(absTarget), { recursive: true });
+            await fsp.writeFile(absTarget, finalText, 'utf8');
+
+            if (hasConflicts) {
+              const cObj = { path: f.path, conflictCount, status: 'unresolved' };
+              conflictMap.set(f.path, cObj);
+              newConflicts.push(cObj);
+            } else {
+              const prevH = new Set(appliedHunksMap[f.path] || []);
+              for (const h of pickedHunks) prevH.add(h.hunkId);
+              appliedHunksMap[f.path] = Array.from(prevH);
+              newlyAppliedHunks[f.path] = pickedHunks.map((h) => h.hunkId);
+              const dH = new Set(discardedHunksMap[f.path] || []);
+              const allHunksHandled = f.hunks.every((h) => prevH.has(h.hunkId) || dH.has(h.hunkId));
+              if (isWholeFile || allHunksHandled) {
+                appliedFilesSet.add(f.path);
+                newlyAppliedFiles.push(f.path);
+              }
+              conflictMap.delete(f.path);
+            }
+          }
+
+          if (cpTx) {
+            for (const entryId of cpEntries.values()) {
+              fileCheckpointStore.recordAfter(cpTx.checkpointId, entryId);
+            }
+            fileCheckpointStore.commitTransaction(cpTx.checkpointId);
+          }
+        } catch (err) {
+          if (cpTx) {
+            try { fileCheckpointStore.abortTransaction(cpTx.checkpointId, 'worktree_apply_error'); } catch { /* ignore */ }
+          }
+          throw err;
+        }
+
+        const appliedFiles = Array.from(appliedFilesSet);
+        const discardedFiles = Array.from(discardedFilesSet);
+        const conflictFiles = Array.from(conflictMap.values());
+        const unresolvedConflicts = conflictFiles.some((c) => c.status !== 'resolved');
+        const settled = allPatchFilesSettled(parsed, appliedFiles, discardedFiles, conflictFiles);
+
+        const nextState = unresolvedConflicts
+          ? 'conflict'
+          : (settled ? 'applied_cleanup_pending' : 'partially_applied');
+
+        const patchFields = {
+          appliedFiles,
+          discardedFiles,
+          appliedHunks: appliedHunksMap,
+          discardedHunks: discardedHunksMap,
+          conflictFiles,
+          partialVerifyStatus: unresolvedConflicts ? 'none' : 'pending',
+          lastCheckpointId: cpTx ? cpTx.checkpointId : result.marker.lastCheckpointId,
+          errorCode: unresolvedConflicts ? 'PATCH_CONFLICT' : null,
+          error: unresolvedConflicts ? `${conflictFiles.filter((c) => c.status !== 'resolved').length} 个文件存在三方合并冲突` : null,
+        };
+
+        if (result.marker.state === nextState) {
+          const updated = normalizeMarker({ ...result.marker, ...patchFields, updatedAt: Date.now() });
+          if (updated) {
+            await writeMarker(result.root, updated);
+            result.marker = updated;
+          }
+        } else {
+          await updateState(result, nextState, patchFields);
+        }
+
+        let cleanupWarning = null;
+        if (nextState === 'applied_cleanup_pending' && !keepWorktree) {
+          const cleaned = await cleanupResult(repo, result.marker.id);
+          if (!cleaned.ok) cleanupWarning = cleaned.error;
+        }
+
+        return {
+          ok: true,
+          appliedFiles: newlyAppliedFiles,
+          appliedHunks: newlyAppliedHunks,
+          conflictFiles,
+          hasConflicts: unresolvedConflicts,
+          checkpointId: cpTx ? cpTx.checkpointId : null,
+          cleanupWarning,
+          result: publicSummary(result.marker),
+        };
+      } catch (err) {
+        return worktreeError(err.code || 'PATCH_INVALID', err.message || '细粒度应用隔离补丁失败');
+      }
+    });
+  }
+
+  async function discardPartial({ projectPath, resultId, files = null, hunks = null } = {}) {
+    let repo;
+    try { repo = await resolveRepo(projectPath); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
+    return withProjectLock(repo.projectIdentity, async () => {
+      const result = await resultById(repo.projectRoot, resultId);
+      if (!result || result.marker.projectIdentity !== repo.projectIdentity) return worktreeError('RESULT_NOT_FOUND', '隔离结果不存在');
+      if (!['ready', 'partially_applied', 'conflict'].includes(result.marker.state)) {
+        return worktreeError('PATCH_INVALID', '当前隔离结果不可部分丢弃');
+      }
+      const { bytes } = await validateReadyResult(result, repo);
+      const parsed = parseGitPatch(bytes.toString('utf8'));
+      const appliedFilesSet = new Set(result.marker.appliedFiles || []);
+      const discardedFilesSet = new Set(result.marker.discardedFiles || []);
+      const appliedHunksMap = { ...(result.marker.appliedHunks || {}) };
+      const discardedHunksMap = { ...(result.marker.discardedHunks || {}) };
+      const conflictMap = new Map((result.marker.conflictFiles || []).map((c) => [c.path, { ...c }]));
+
+      for (const p of Array.isArray(files) ? files : []) {
+        const norm = String(p || '').replace(/\\/g, '/');
+        if (norm && !appliedFilesSet.has(norm)) {
+          discardedFilesSet.add(norm);
+          conflictMap.delete(norm);
+        }
+      }
+      if (hunks && typeof hunks === 'object') {
+        for (const [p, ids] of Object.entries(hunks)) {
+          const norm = String(p || '').replace(/\\/g, '/');
+          if (!norm || !Array.isArray(ids)) continue;
+          const set = new Set(discardedHunksMap[norm] || []);
+          for (const id of ids) set.add(String(id));
+          discardedHunksMap[norm] = Array.from(set);
+          const fileObj = parsed.find((f) => f.path === norm);
+          if (fileObj && fileObj.hunks.length > 0) {
+            const aSet = new Set(appliedHunksMap[norm] || []);
+            if (fileObj.hunks.every((h) => aSet.has(h.hunkId) || set.has(h.hunkId))) {
+              if (aSet.size === 0) discardedFilesSet.add(norm);
+              else appliedFilesSet.add(norm);
+            }
+          }
+        }
+      }
+
+      const appliedFiles = Array.from(appliedFilesSet);
+      const discardedFiles = Array.from(discardedFilesSet);
+      const conflictFiles = Array.from(conflictMap.values());
+      const settled = allPatchFilesSettled(parsed, appliedFiles, discardedFiles, conflictFiles);
+      const nextState = settled
+        ? (appliedFiles.length > 0 ? 'applied_cleanup_pending' : 'discarded_cleanup_pending')
+        : (appliedFiles.length > 0 || discardedFiles.length > 0 ? 'partially_applied' : result.marker.state);
+
+      const patchFields = { appliedFiles, discardedFiles, appliedHunks: appliedHunksMap, discardedHunks: discardedHunksMap, conflictFiles };
+      if (result.marker.state === nextState) {
+        const updated = normalizeMarker({ ...result.marker, ...patchFields, updatedAt: Date.now() });
+        if (updated) {
+          await writeMarker(result.root, updated);
+          result.marker = updated;
+        }
+      } else {
+        await updateState(result, nextState, patchFields);
+      }
+
+      let cleanupWarning = null;
+      if (nextState === 'applied_cleanup_pending' || nextState === 'discarded_cleanup_pending') {
+        const cleaned = await cleanupResult(repo, result.marker.id);
+        if (!cleaned.ok) cleanupWarning = cleaned.error;
+      }
+      return { ok: true, cleanupWarning, result: publicSummary(result.marker) };
+    });
+  }
+
+  async function resolveConflict({
+    projectPath,
+    resultId,
+    filePath,
+    strategy,
+    manualContent = null,
+    confirmed = false,
+    fileCheckpointStore = null,
+    sessionId = '',
+  } = {}) {
+    if (confirmed !== true) {
+      return worktreeError('CONFIRMATION_REQUIRED', '解决冲突必须经过用户显式确认');
+    }
+    let repo;
+    try { repo = await resolveRepo(projectPath); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
+    return withProjectLock(repo.projectIdentity, async () => {
+      const result = await resultById(repo.projectRoot, resultId);
+      if (!result || result.marker.projectIdentity !== repo.projectIdentity) return worktreeError('RESULT_NOT_FOUND', '隔离结果不存在');
+      const relPath = String(filePath || '').replace(/\\/g, '/');
+      const relToRepo = toRepoRelative(repo, relPath);
+      if (!relToRepo) return worktreeError('PATH_UNSAFE', '非法文件路径');
+      const absTarget = path.join(repo.repoRoot, relToRepo);
+      if (!fs.existsSync(absTarget)) return worktreeError('FILE_NOT_FOUND', '目标冲突文件不存在');
+
+      const currentText = await fsp.readFile(absTarget, 'utf8');
+      const resolved = resolveConflictText(currentText, strategy, manualContent);
+      if (!resolved.ok) return worktreeError(resolved.code, resolved.error);
+
+      let cpTx = null;
+      let cpEntryId = null;
+      const relToProject = path.relative(repo.projectRoot, absTarget).replace(/\\/g, '/');
+      if (fileCheckpointStore && relToProject && !relToProject.startsWith('..')) {
+        cpTx = fileCheckpointStore.beginTransaction({
+          sessionId: String(sessionId || result.marker.sessionId || ''),
+          source: 'worktree_apply',
+          label: `解决冲突 (${relPath})`,
+        });
+        cpEntryId = fileCheckpointStore.recordBefore(cpTx.checkpointId, { op: 'modify', path: relToProject }).entryId;
+      }
+
+      await fsp.writeFile(absTarget, resolved.text, 'utf8');
+      if (cpTx && cpEntryId) {
+        fileCheckpointStore.recordAfter(cpTx.checkpointId, cpEntryId);
+        fileCheckpointStore.commitTransaction(cpTx.checkpointId);
+      }
+
+      const conflictFiles = (result.marker.conflictFiles || []).map((c) => (
+        c.path === relPath ? { ...c, status: 'resolved', conflictCount: 0 } : c
+      ));
+      const appliedFiles = Array.from(new Set([...(result.marker.appliedFiles || []), relPath]));
+      const discardedFiles = result.marker.discardedFiles || [];
+      const { bytes } = await validateReadyResult(result, repo);
+      const parsed = parseGitPatch(bytes.toString('utf8'));
+      const stillConflicting = conflictFiles.some((c) => c.status !== 'resolved');
+      const settled = allPatchFilesSettled(parsed, appliedFiles, discardedFiles, conflictFiles);
+      const nextState = stillConflicting
+        ? 'conflict'
+        : (settled ? 'applied_cleanup_pending' : 'partially_applied');
+
+      const patchFields = {
+        appliedFiles,
+        conflictFiles,
+        partialVerifyStatus: stillConflicting ? 'none' : 'pending',
+        lastCheckpointId: cpTx ? cpTx.checkpointId : result.marker.lastCheckpointId,
+        errorCode: stillConflicting ? 'PATCH_CONFLICT' : null,
+        error: stillConflicting ? result.marker.error : null,
+      };
+      if (result.marker.state === nextState) {
+        const updated = normalizeMarker({ ...result.marker, ...patchFields, updatedAt: Date.now() });
+        if (updated) {
+          await writeMarker(result.root, updated);
+          result.marker = updated;
+        }
+      } else {
+        await updateState(result, nextState, patchFields);
+      }
+
+      return {
+        ok: true,
+        filePath: relPath,
+        strategy,
+        checkpointId: cpTx ? cpTx.checkpointId : null,
+        result: publicSummary(result.marker),
+      };
+    });
+  }
+
+  async function verifyPartial({ projectPath, resultId, runVerify } = {}) {
+    let repo;
+    try { repo = await resolveRepo(projectPath); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
+    return withProjectLock(repo.projectIdentity, async () => {
+      const result = await resultById(repo.projectRoot, resultId);
+      if (!result || result.marker.projectIdentity !== repo.projectIdentity) return worktreeError('RESULT_NOT_FOUND', '隔离结果不存在');
+      if (typeof runVerify !== 'function') return worktreeError('VERIFY_UNAVAILABLE', '复验执行器不可用');
+      const verifyOut = await runVerify({
+        projectPath: repo.projectRoot,
+        resultId,
+        appliedFiles: result.marker.appliedFiles || [],
+      });
+      const passed = verifyOut && verifyOut.ok === true && verifyOut.passed !== false;
+      const partialVerifyStatus = passed ? 'passed' : 'failed';
+      const updated = normalizeMarker({ ...result.marker, partialVerifyStatus, updatedAt: Date.now() });
+      if (updated) {
+        await writeMarker(result.root, updated);
+        result.marker = updated;
+      }
+      return {
+        ok: true,
+        passed,
+        partialVerifyStatus,
+        details: verifyOut,
+        result: publicSummary(result.marker),
+      };
     });
   }
 
   return {
     create, createAtCommit, preflightRemoteCreate, collect, retryCollect, validateFrozenProfile, list, recover, get, open, apply, discard, cleanup,
+    inspectPatch, applyPartial, discardPartial, resolveConflict, verifyPartial,
     preflightPr, createPr, retryPr, cleanupPr,
     inspectRemoteResult, verifyPrUpdate, preparePrUpdate, failPrUpdate, completePrUpdate,
     listPrs, getPr, editPr, commentPr, closePr, reopenPr, readyPr, mergePr,

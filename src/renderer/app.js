@@ -49,6 +49,7 @@ let e9PtyUi = null;
 let e10TasksUi = null;
 let e11UsageBudgetUi = null;
 let e12SessionToolsUi = null;
+let e13CheckpointApplyUi = null;
 let prAuditUi = null;
 let prAuditRecheckUi = null;
 let prAuditTrackingUi = null;
@@ -1505,6 +1506,7 @@ function fileChangesStripHtml(changes) {
 function worktreeStateLabel(state) {
   return ({
     creating: '创建中', running: '子 Agent 运行中', collecting: '收集中', ready: '待审',
+    partially_applied: '部分已应用',
     collect_failed: '收集失败', oversize: '补丁过大', conflict: '与主项目冲突', applying: '应用中',
     apply_uncertain: '应用状态不确定', applied_cleanup_pending: '已应用，待清理',
     discarded_cleanup_pending: '已丢弃，待清理',
@@ -1706,7 +1708,7 @@ function renderWorktreeCards(root, session) {
     goal.textContent = ref.goal || '未命名子任务';
     const summary = document.createElement('div');
     summary.className = 'worktree-result-summary';
-    summary.textContent = `${fileCount} 个文件 · +${stats.additions || 0}/-${stats.deletions || 0}${stats.binaryFiles ? ` · 二进制 ${stats.binaryFiles}` : ''} · 基线 ${head}`;
+    summary.textContent = `${fileCount} 个文件 · +${stats.additions || 0}/-${stats.deletions || 0}${stats.binaryFiles ? ` · 二进制 ${stats.binaryFiles}` : ''} · 基线 ${head}${ref.baseDirty ? ' · 脏基线快照' : ''}`;
     card.append(title, goal, summary);
 
     if (ref.pr?.url) {
@@ -1761,6 +1763,15 @@ function renderWorktreeCards(root, session) {
       button.addEventListener('click', () => worktreeAction(session, ref, action)); actions.appendChild(button);
     };
     if (ref.canApply) addButton(`应用全部（${fileCount} 个文件）`, 'apply', true, true, true);
+    if (ref.canPartialApply || ref.canResolveConflicts) {
+      const granularBtn = document.createElement('button');
+      granularBtn.type = 'button';
+      granularBtn.className = 'btn-secondary';
+      granularBtn.textContent = ref.canResolveConflicts ? '解决冲突 / 逐项应用' : '逐文件/Hunk 审阅';
+      granularBtn.disabled = busy || mutationBlocked;
+      granularBtn.addEventListener('click', () => e13CheckpointApplyUi?.openGranularApplyModal?.(session, ref));
+      actions.appendChild(granularBtn);
+    }
     if (ref.canCreatePr) addButton(ref.canRetryPr ? '重试 PR' : '创建 Draft PR', 'prForm', true, false, true);
     if (ref.canUpdatePr) addButton(['pr_update_uncertain', 'pr_update_cleanup_pending'].includes(ref.state) ? '核对更新状态' : ref.canRetryPrUpdate ? '重试更新此 PR' : '更新此 PR', 'updatePr', true, false, true);
     if (ref.originKind === 'pr_review' && ref.reviewRef) addButton('查看原审查线程', 'reviewThread');
@@ -1949,7 +1960,10 @@ function renderMessages() {
     const archiveBtn = msg.compact && msg.compactArchiveId
       ? `<button type="button" class="linkish e12-archive-btn" data-open-archive="${escapeHtml(msg.compactArchiveId)}" title="查看或恢复压缩前的原始消息">归档</button>`
       : '';
-    const actionsHtml = (branchBtn || archiveBtn) ? `<div class="e12-msg-actions">${branchBtn}${archiveBtn}</div>` : '';
+    const checkpointBtn = msg.role === 'assistant' && msg.fileCheckpointId
+      ? `<button type="button" class="linkish e13-undo-btn" data-e13-cp="${escapeHtml(msg.fileCheckpointId)}" title="预览并撤回此轮 AI 修改的文件">撤回此轮修改</button>`
+      : '';
+    const actionsHtml = (branchBtn || archiveBtn || checkpointBtn) ? `<div class="e12-msg-actions">${checkpointBtn}${branchBtn}${archiveBtn}</div>` : '';
     return '<div class="msg '+roleClass+errClass+compactClass+'"'+msgIdAttr+'><div class="bubble"><div class="msg-meta">'+escapeHtml(who)+'</div>'+attHtml+strip+renderMarkdownLite(msg.content)+planHtml+trajHtml+actionsHtml+'</div></div>';
   }).join('') + (showTyping ? '<div class="typing">'+escapeHtml(botName)+' 正在输入… <button type="button" class="linkish" id="inline-stop">停止</button></div>' : '') + renderInlineMcpTasks();
   renderWorktreeCards(list, session);
@@ -1967,6 +1981,12 @@ function renderMessages() {
       btn.addEventListener('click', () => {
         const aid = btn.getAttribute('data-open-archive');
         if (session) e12SessionToolsUi?.openArchivePanel?.(session, aid).catch((e) => toast(e?.message || String(e)));
+      });
+    });
+    list.querySelectorAll('[data-e13-cp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = btn.getAttribute('data-e13-cp');
+        if (cid) e13CheckpointApplyUi?.openRestoreConfirm?.(cid, 'undo').catch((e) => toast(e?.message || String(e)));
       });
     });
   }
@@ -2442,6 +2462,7 @@ function finalizeChatRun(opts = {}) {
     ...(modelSource ? { modelSource } : {}),
     createdAt: Date.now(),
     ...(fileChanges ? { fileChanges } : {}),
+    ...(chatRun.fileCheckpointId ? { fileCheckpointId: chatRun.fileCheckpointId } : {}),
     ...(chatRun.planPart ? {
       planId: chatRun.planPart.planId,
       planTitle: chatRun.planPart.title,
@@ -3265,6 +3286,7 @@ function handleChatEvent(ev) {
     chatRun.doneEvent = true;
     if (ev.content != null) chatRun.contentFinal = String(ev.content);
     if (ev.applied) chatRun.applied = ev.applied;
+    if (ev.fileCheckpointId) chatRun.fileCheckpointId = String(ev.fileCheckpointId);
     if (!Array.isArray(chatRun.fileChanges)) chatRun.fileChanges = [];
     if (Array.isArray(ev.fileChanges) && ev.fileChanges.length) {
       for (const fc of ev.fileChanges) mergeFileChangeEntry(chatRun.fileChanges, fc);
@@ -7241,6 +7263,7 @@ function boot() {
   window.addEventListener('beforeunload', () => {
     if (window.E5Attachments) for (const session of sessions) forgetAttachmentSession(session.id);
     clearInterval(ciWatchClock); ciWatchUi?.close(); prReviewUi?.close(); prAuditUi?.close(); prAuditRecheckUi?.close(); prAuditTrackingUi?.close(); e9PtyUi?.destroy?.(); e10TasksUi?.destroy?.(); e11UsageBudgetUi?.destroy?.(); e12SessionToolsUi?.destroy?.(); pullRequestDrafts.clear(); pullRequestForm = null;
+    e13CheckpointApplyUi?.destroy?.();
   }, { once: true });
   renderEmojiPanel();
   bindEvents();
@@ -7314,6 +7337,25 @@ function boot() {
     isSessionRunning: (sessionId) => sessionHasForegroundWork(sessionId),
     toast,
   }) || null;
+  e13CheckpointApplyUi = window.E13CheckpointApplyUi?.create?.({
+    document,
+    api: window.codex,
+    getActiveProjectBindingId: async () => {
+      const s = activeSession();
+      const p = sessionProject(s);
+      if (!p?.path) return '';
+      return worktreeBindings.get(p.id) || await bindWorktreeProject(p);
+    },
+    getActiveSession: () => activeSession(),
+    refreshWorktreeList: async (s) => {
+      const p = sessionProject(s || activeSession());
+      if (p?.path) await reconcileWorktreeResults(p);
+    },
+    toast,
+  }) || null;
+  document.getElementById('btn-file-checkpoints')?.addEventListener('click', () => {
+    e13CheckpointApplyUi?.openCheckpointPanel?.().catch((e) => toast(e?.message || String(e)));
+  });
   bindAtComplete();
   // One global chat:event listener; routes by active chatRun / runId (+ terminal-*)
   if (window.codex?.onChatEvent) {

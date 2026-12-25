@@ -62,6 +62,13 @@ const DEFAULT_SETTINGS = {
   runtimeCompactKeepGroups: 4, // clamp 2..12
   compactArchiveMaxPerSession: 20, // clamp 5..100
   compactArchiveMaxBytes: 16 * 1024 * 1024, // clamp 2MiB..128MiB
+  // Phase E13 file checkpoints & dirty-base granular apply
+  fileCheckpointEnabled: true,
+  fileCheckpointMaxPerProject: 50, // clamp 10..300
+  fileCheckpointMaxBytes: 128 * 1024 * 1024, // clamp 16MiB..1GiB
+  fileCheckpointMaxFileBytes: 4 * 1024 * 1024, // clamp 256KiB..16MiB
+  fileCheckpointRetentionDays: 30, // clamp 1..180
+  worktreeAllowDirtyBase: true,
   // Phase D.2 long-term memory
   memoryEnabled: true,
   memoryMaxEntries: 200, // clamp 20..2000
@@ -130,6 +137,17 @@ function clampCompactSettings(s) {
   s.runtimeCompactKeepGroups = clampInt(s.runtimeCompactKeepGroups, 2, 12, 4);
   s.compactArchiveMaxPerSession = clampInt(s.compactArchiveMaxPerSession, 5, 100, 20);
   s.compactArchiveMaxBytes = clampInt(s.compactArchiveMaxBytes, 2 * 1024 * 1024, 128 * 1024 * 1024, 16 * 1024 * 1024);
+  return s;
+}
+
+/** Phase E13: normalize file checkpoint & dirty-base settings in place. */
+function clampFileCheckpointSettings(s) {
+  s.fileCheckpointEnabled = s.fileCheckpointEnabled !== false;
+  s.fileCheckpointMaxPerProject = clampInt(s.fileCheckpointMaxPerProject, 10, 300, 50);
+  s.fileCheckpointMaxBytes = clampInt(s.fileCheckpointMaxBytes, 16 * 1024 * 1024, 1024 * 1024 * 1024, 128 * 1024 * 1024);
+  s.fileCheckpointMaxFileBytes = clampInt(s.fileCheckpointMaxFileBytes, 256 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024);
+  s.fileCheckpointRetentionDays = clampInt(s.fileCheckpointRetentionDays, 1, 180, 30);
+  s.worktreeAllowDirtyBase = s.worktreeAllowDirtyBase !== false;
   return s;
 }
 
@@ -516,6 +534,7 @@ function normalizeSettings(settings) {
   settings.mcpServers = sanitizeMcpServers(settings.mcpServers, { allowRootPaths: true });
   settings.modelCredentialCleanup = normalizeCleanupJournal(settings.modelCredentialCleanup);
   clampCompactSettings(settings);
+  clampFileCheckpointSettings(settings);
   clampMemorySettings(settings);
   clampWebSettings(settings);
   clampUsageSettings(settings);
@@ -718,6 +737,7 @@ module.exports = {
   saveSettings,
   clampInt,
   clampCompactSettings,
+  clampFileCheckpointSettings,
   clampMemorySettings,
   clampWebSettings,
   clampUsageSettings,

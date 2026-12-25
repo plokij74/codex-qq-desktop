@@ -9,6 +9,7 @@ const PLAN_HIDDEN_TOOLS = new Set([
   'search_replace',
   'write_file',
   'delete_path',
+  'rename_path',
   'git_commit',
   'run_terminal',
   'verification_start',

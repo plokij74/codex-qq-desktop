@@ -503,6 +503,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         subagentId,
         goal: String(markerGoal || goal || '').slice(0, 500),
         signal: ctx.signal,
+        allowDirtyBase: ctx.settings?.worktreeAllowDirtyBase !== false,
       });
       if (!created?.ok) return created || { ok: false, kind: 'implement', error: '隔离 worktree 创建失败' };
       const handle = created.handle;

@@ -4,7 +4,7 @@ const RESULT_ID_RE = /^wt_[A-Za-z0-9]{6,80}$/;
 const SHA1_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
-const MARKER_VERSION = 5;
+const MARKER_VERSION = 6;
 const PENDING_LIMIT = 3;
 const PATCH_MAX_BYTES = 16 * 1024 * 1024;
 const FILE_SUMMARY_LIMIT = 200;
@@ -18,6 +18,7 @@ const STATES = new Set([
   'ready',
   'collect_failed',
   'oversize',
+  'partially_applied',
   'conflict',
   'applying',
   'apply_uncertain',
@@ -42,11 +43,12 @@ const TRANSITIONS = Object.freeze({
   creating: new Set(['running', 'collect_failed']),
   running: new Set(['collecting', 'collect_failed', 'discarded_cleanup_pending']),
   collecting: new Set(['ready', 'collect_failed', 'oversize', 'discarded_cleanup_pending']),
-  ready: new Set(['applying', 'discarded_cleanup_pending', 'conflict', 'pr_preparing', 'pr_update_preparing']),
+  ready: new Set(['applying', 'partially_applied', 'discarded_cleanup_pending', 'conflict', 'pr_preparing', 'pr_update_preparing', 'applied_cleanup_pending']),
   collect_failed: new Set(['collecting', 'discarded_cleanup_pending']),
   oversize: new Set(['discarded_cleanup_pending']),
-  conflict: new Set(['applying', 'discarded_cleanup_pending', 'pr_preparing', 'pr_update_preparing']),
-  applying: new Set(['ready', 'conflict', 'apply_uncertain', 'applied_cleanup_pending']),
+  partially_applied: new Set(['applying', 'ready', 'conflict', 'applied_cleanup_pending', 'discarded_cleanup_pending']),
+  conflict: new Set(['applying', 'ready', 'partially_applied', 'applied_cleanup_pending', 'discarded_cleanup_pending', 'pr_preparing', 'pr_update_preparing']),
+  applying: new Set(['ready', 'partially_applied', 'conflict', 'apply_uncertain', 'applied_cleanup_pending']),
   apply_uncertain: new Set(),
   applied_cleanup_pending: new Set(),
   discarded_cleanup_pending: new Set(),
@@ -141,10 +143,54 @@ function normalizePrChecks(raw) {
   };
 }
 
+function cleanRelPath(value) {
+  const p = String(value || '').replace(/\\/g, '/').trim();
+  if (!p || p.startsWith('/') || /(^|\/)\.\.(?:\/|$)/.test(p) || /\0/.test(p)) return null;
+  return p;
+}
+
+function normalizePathList(raw, limit = FILE_SUMMARY_LIMIT) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const p = cleanRelPath(item);
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function normalizeHunkMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  let keys = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    const p = cleanRelPath(k);
+    if (!p || !Array.isArray(v)) continue;
+    const ids = [];
+    const seen = new Set();
+    for (const id of v) {
+      const s = String(id || '').trim();
+      if (!s || seen.has(s) || s.length > 80) continue;
+      seen.add(s);
+      ids.push(s);
+      if (ids.length >= 200) break;
+    }
+    if (ids.length > 0) {
+      out[p] = ids;
+      keys += 1;
+      if (keys >= FILE_SUMMARY_LIMIT) break;
+    }
+  }
+  return out;
+}
+
 function normalizeMarker(raw, { now = Date.now() } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const inputVersion = Number(raw.version);
-  if (![1, 2, 3, 4, MARKER_VERSION].includes(inputVersion) || !isResultId(raw.id) || !STATES.has(raw.state)) return null;
+  if (![1, 2, 3, 4, 5, MARKER_VERSION].includes(inputVersion) || !isResultId(raw.id) || !STATES.has(raw.state)) return null;
   const repoRoot = normalizePath(raw.repoRoot);
   const projectRoot = normalizePath(raw.projectRoot);
   const projectIdentity = text(raw.projectIdentity, 600);
@@ -222,6 +268,47 @@ function normalizeMarker(raw, { now = Date.now() } = {}) {
     updatedAt: Number.isFinite(Number(rawUpdate.updatedAt)) ? Number(rawUpdate.updatedAt) : 0,
   };
 
+  // Phase E13: Dirty Base & granular apply tracking
+  const baseDirty = raw.baseDirty === true;
+  const baseSnapshotCommit = raw.baseSnapshotCommit == null || raw.baseSnapshotCommit === ''
+    ? null
+    : (isSha1(raw.baseSnapshotCommit) ? String(raw.baseSnapshotCommit).toLowerCase() : null);
+  const baseDirtyTree = raw.baseDirtyTree == null || raw.baseDirtyTree === ''
+    ? null
+    : (isSha1(raw.baseDirtyTree) ? String(raw.baseDirtyTree).toLowerCase() : null);
+  const baseDirtyFiles = [];
+  for (const item of Array.isArray(raw.baseDirtyFiles) ? raw.baseDirtyFiles : []) {
+    if (!item || typeof item !== 'object') continue;
+    const p = cleanRelPath(item.path);
+    if (!p) continue;
+    baseDirtyFiles.push({
+      path: p,
+      status: text(item.status || 'M', 8),
+      sha256: isSha256(item.sha256) ? String(item.sha256).toLowerCase() : null,
+    });
+    if (baseDirtyFiles.length >= FILE_SUMMARY_LIMIT) break;
+  }
+  const appliedFiles = normalizePathList(raw.appliedFiles);
+  const discardedFiles = normalizePathList(raw.discardedFiles);
+  const appliedHunks = normalizeHunkMap(raw.appliedHunks);
+  const discardedHunks = normalizeHunkMap(raw.discardedHunks);
+  const conflictFiles = [];
+  for (const item of Array.isArray(raw.conflictFiles) ? raw.conflictFiles : []) {
+    if (!item || typeof item !== 'object') continue;
+    const p = cleanRelPath(item.path);
+    if (!p) continue;
+    conflictFiles.push({
+      path: p,
+      conflictCount: Number.isFinite(Number(item.conflictCount)) ? Math.max(0, Math.floor(Number(item.conflictCount))) : 0,
+      status: ['unresolved', 'resolved'].includes(item.status) ? item.status : 'unresolved',
+    });
+    if (conflictFiles.length >= FILE_SUMMARY_LIMIT) break;
+  }
+  const partialVerifyStatus = ['none', 'pending', 'passed', 'failed'].includes(raw.partialVerifyStatus)
+    ? raw.partialVerifyStatus
+    : 'none';
+  const lastCheckpointId = raw.lastCheckpointId ? text(raw.lastCheckpointId, 80) : null;
+
   return {
     version: MARKER_VERSION,
     id: String(raw.id),
@@ -255,6 +342,17 @@ function normalizeMarker(raw, { now = Date.now() } = {}) {
     error: raw.error ? text(raw.error, ERROR_MAX) : null,
     pr,
     prUpdate,
+    baseDirty,
+    baseSnapshotCommit,
+    baseDirtyTree,
+    baseDirtyFiles,
+    appliedFiles,
+    discardedFiles,
+    appliedHunks,
+    discardedHunks,
+    conflictFiles,
+    partialVerifyStatus,
+    lastCheckpointId,
     ...(Number.isFinite(Number(now)) ? {} : {}),
   };
 }
@@ -301,15 +399,15 @@ function isUnresolved(marker) {
 function capabilityFor(marker) {
   const state = typeof marker === 'string' ? marker : marker?.state;
   const discardable = new Set([
-    'running', 'collecting', 'ready', 'collect_failed', 'oversize', 'conflict', 'pr_failed', 'pr_update_failed',
+    'running', 'collecting', 'ready', 'partially_applied', 'collect_failed', 'oversize', 'conflict', 'pr_failed', 'pr_update_failed',
   ]);
   return {
-    canApply: state === 'ready' || state === 'conflict',
+    canApply: state === 'ready' || state === 'conflict' || state === 'partially_applied',
     canDiscard: discardable.has(state),
     canRetryCollect: state === 'collect_failed',
     canCleanup: state === 'applied_cleanup_pending' || state === 'discarded_cleanup_pending',
     canOpen: STATES.has(state) && !['creating', 'pr_created', 'pr_cleanup_pending', 'pr_update_cleanup_pending', 'pr_updated'].includes(state),
-    canPreview: ['ready', 'conflict', 'applied_cleanup_pending', 'pr_update_failed', 'pr_update_uncertain'].includes(state),
+    canPreview: ['ready', 'partially_applied', 'conflict', 'applied_cleanup_pending', 'pr_update_failed', 'pr_update_uncertain'].includes(state),
     canCreatePr: (state === 'ready' || state === 'conflict' || state === 'pr_failed') && marker?.deliveryKind !== 'github_pr_update',
     canRetryPr: state === 'pr_failed',
     canCleanupPr: state === 'pr_cleanup_pending',
@@ -346,6 +444,19 @@ function publicSummary(raw) {
     error: marker.error,
     pr: marker.pr,
     prUpdate: marker.prUpdate,
+    baseDirty: marker.baseDirty,
+    baseSnapshotCommit: marker.baseSnapshotCommit,
+    baseDirtyTree: marker.baseDirtyTree,
+    baseDirtyFiles: marker.baseDirtyFiles,
+    appliedFiles: marker.appliedFiles,
+    discardedFiles: marker.discardedFiles,
+    appliedHunks: marker.appliedHunks,
+    discardedHunks: marker.discardedHunks,
+    conflictFiles: marker.conflictFiles,
+    partialVerifyStatus: marker.partialVerifyStatus,
+    lastCheckpointId: marker.lastCheckpointId,
+    canPartialApply: marker.state === 'ready' || marker.state === 'conflict' || marker.state === 'partially_applied',
+    canResolveConflicts: marker.state === 'conflict' && Array.isArray(marker.conflictFiles) && marker.conflictFiles.some((f) => f.status !== 'resolved'),
     ...capabilityFor(marker),
   };
 }

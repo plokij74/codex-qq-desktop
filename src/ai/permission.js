@@ -37,6 +37,7 @@ function riskForTool(toolName) {
   if (WRITE_TOOLS.has(name)) return 'write';
   if (name === 'web_fetch' || name === 'web_search') return 'network';
   if (name === 'delete_path') return 'delete';
+  if (name === 'rename_path') return 'write';
   if (name === 'run_terminal') return 'terminal';
   if (name === 'verification_start') return 'terminal';
   if (name === 'workflow_start' || name === 'workflow_cancel') return 'terminal';
