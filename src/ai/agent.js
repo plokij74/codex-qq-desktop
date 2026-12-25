@@ -504,19 +504,42 @@ function boundSettings(settings, modelBinding) {
 function boundHostTools(tools, ctx) {
   if (ctx.modelBinding.compatibility.toolMode === 'none') return [];
   const child = Number(ctx.subagentDepth) >= 1 || ctx.exploreReadonly;
-  const childAllow = ctx.subagentKind === 'implement'
-    ? IMPLEMENT_TOOLS : new Set([...EXPLORE_READONLY, ...ENGINEERING_READONLY]);
+  const grant = ctx.extensions?.capabilityGrant;
+  const childAllow = grant && typeof grant === 'object'
+    ? new Set([
+      ...(Array.isArray(grant.tools) ? grant.tools : []),
+      ...(Array.isArray(grant.mcpTools) ? grant.mcpTools : []),
+      ...(Array.isArray(grant.skills) && grant.skills.length > 0 ? ['list_skills', 'use_skill'] : []),
+      ...(grant.allowSpawn ? ['spawn_explore', 'spawn_explores', 'spawn_implement', 'spawn_implements', 'send_subagent_message', 'list_subagents', 'control_subagent'] : []),
+    ])
+    : (ctx.subagentKind === 'implement'
+      ? IMPLEMENT_TOOLS : new Set([...EXPLORE_READONLY, ...ENGINEERING_READONLY]));
   return tools.filter((tool) => {
     const name = toolName(tool);
     if (!name || (child && !childAllow.has(name))) return false;
     if (name === 'run_terminal' && !ctx.settings?.terminalEnabled) return false;
     if (['recall', 'remember', 'forget'].includes(name) && ctx.settings?.memoryEnabled === false) return false;
     if (['list_skills', 'use_skill', 'run_skill'].includes(name) && ctx.settings?.skillsEnabled === false) return false;
-    if (['spawn_explore', 'spawn_explores', 'spawn_implement'].includes(name) && ctx.settings?.subagentEnabled === false) return false;
+    if (['spawn_explore', 'spawn_explores', 'spawn_implement', 'spawn_implements', 'send_subagent_message', 'list_subagents', 'control_subagent'].includes(name) && ctx.settings?.subagentEnabled === false) return false;
     if (name.startsWith('mcp_') && !ctx.settings?.mcpEnabled) return false;
     if (name.startsWith('code_index_') && ctx.settings?.codeIndexEnabled === false) return false;
     if (name === 'web_fetch' && !ctx.settings?.webEnabled) return false;
     return true;
+  });
+}
+
+function filterToolsByCapabilityGrant(tools, ctx) {
+  const grant = ctx?.extensions?.capabilityGrant;
+  if (!grant || typeof grant !== 'object' || Number(ctx.subagentDepth) < 1) return tools;
+  const allow = new Set([
+    ...(Array.isArray(grant.tools) ? grant.tools : []),
+    ...(Array.isArray(grant.mcpTools) ? grant.mcpTools : []),
+    ...(Array.isArray(grant.skills) && grant.skills.length > 0 ? ['list_skills', 'use_skill'] : []),
+    ...(grant.allowSpawn ? ['spawn_explore', 'spawn_explores', 'spawn_implement', 'spawn_implements', 'send_subagent_message', 'list_subagents', 'control_subagent'] : []),
+  ]);
+  return tools.filter((tool) => {
+    const name = toolName(tool);
+    return Boolean(name && allow.has(name));
   });
 }
 
@@ -771,7 +794,10 @@ async function toolsForSettings(settings, opts = {}) {
     extensions,
   };
   const tools = filterToolsForMode(await registry.collectTools(ctx), agentMode);
-  return modelBinding != null ? filterAssistantTools(boundHostTools(tools, ctx), modelBinding) : tools;
+  if (modelBinding != null) {
+    return filterAssistantTools(boundHostTools(tools, ctx), modelBinding);
+  }
+  return filterToolsByCapabilityGrant(tools, ctx);
 }
 
 /** Known first-turn inputs only: never starts providers, reads memory or opens MCP connections. */

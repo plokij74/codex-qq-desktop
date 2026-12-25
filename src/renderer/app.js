@@ -50,6 +50,7 @@ let e10TasksUi = null;
 let e11UsageBudgetUi = null;
 let e12SessionToolsUi = null;
 let e13CheckpointApplyUi = null;
+let e14SubagentUi = null;
 let prAuditUi = null;
 let prAuditRecheckUi = null;
 let prAuditTrackingUi = null;
@@ -7355,6 +7356,20 @@ function boot() {
   }) || null;
   document.getElementById('btn-file-checkpoints')?.addEventListener('click', () => {
     e13CheckpointApplyUi?.openCheckpointPanel?.().catch((e) => toast(e?.message || String(e)));
+  });
+  e14SubagentUi = window.E14SubagentUi?.create?.({
+    document,
+    api: window.codex,
+    getActiveProjectPath: () => {
+      const s = activeSession();
+      const p = sessionProject(s);
+      return p?.path || '';
+    },
+    getActiveSession: () => activeSession(),
+    toast,
+  }) || null;
+  document.getElementById('btn-subagents')?.addEventListener('click', () => {
+    e14SubagentUi?.openSubagentPanel?.().catch((e) => toast(e?.message || String(e)));
   });
   bindAtComplete();
   // One global chat:event listener; routes by active chatRun / runId (+ terminal-*)

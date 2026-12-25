@@ -944,7 +944,7 @@ function createWorktreeManager(opts = {}) {
     return listed.ok ? { ...listed, recovered, warnings: [...(listed.warnings || []), ...warnings] } : listed;
   }
 
-  async function createInternal({ project, sessionId, subagentId, goal, baseHead, baseKind = 'local_head', originKind = 'default', remoteCiRef, reviewRef, auditRepairRef, recheckRepairRef, deliveryKind = 'default', allowDirtyBase = false }) {
+  async function createInternal({ project, sessionId, subagentId, goal, baseHead, baseKind = 'local_head', originKind = 'default', remoteCiRef, reviewRef, auditRepairRef, recheckRepairRef, deliveryKind = 'default', allowDirtyBase = false, pendingLimit = PENDING_LIMIT }) {
     let repo;
     try { repo = await resolveRepo(project?.path); } catch (err) { return worktreeError(err.code || 'NOT_GIT_REPO', err.message); }
     return withProjectLock(repo.projectIdentity, async () => {
@@ -972,7 +972,10 @@ function createWorktreeManager(opts = {}) {
           const marker = await readMarker(root);
           if (marker && marker.projectIdentity === repo.projectIdentity && isUnresolved(marker)) unresolved += 1;
         }
-        if (unresolved >= PENDING_LIMIT) return worktreeError('PENDING_LIMIT', '待处理的隔离改动已达到 3 个，请先处理已有卡片');
+        const effectivePendingLimit = Math.max(PENDING_LIMIT, Math.min(8, Number(pendingLimit) || PENDING_LIMIT));
+        if (unresolved >= effectivePendingLimit) {
+          return worktreeError('PENDING_LIMIT', `待处理的隔离改动已达到 ${effectivePendingLimit} 个，请先处理已有卡片`);
+        }
 
         let id = makeResultId();
         let resultRoot = path.join(artifactsRoot, id);

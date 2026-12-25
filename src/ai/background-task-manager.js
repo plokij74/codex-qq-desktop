@@ -751,6 +751,33 @@ function createBackgroundTaskManager(options = {}) {
     return { ok: true, cancelledCount: cancellations.length };
   }
 
+  function upsertExternalTask(payload = {}) {
+    const taskId = String(payload.taskId || '').trim();
+    if (!taskId) return errRes('TASK_INVALID', '缺少 taskId');
+    const existing = nativeRecords.get(taskId) || null;
+    const ts = now();
+    const record = {
+      taskId,
+      kind: payload.kind || existing?.kind || TASK_KINDS.SUBAGENT,
+      title: String(payload.title || existing?.title || taskId),
+      state: payload.state || existing?.state || TASK_STATES.QUEUED,
+      subState: payload.subState ?? existing?.subState ?? null,
+      recoveryState: payload.recoveryState ?? existing?.recoveryState ?? RECOVERY_STATES.NONE,
+      claimState: payload.claimState ?? existing?.claimState ?? CLAIM_STATES.NOT_APPLICABLE,
+      unread: payload.unread !== undefined ? Boolean(payload.unread) : (existing?.unread ?? false),
+      sessionId: payload.sessionId ?? existing?.sessionId ?? null,
+      projectPath: payload.projectPath ?? existing?.projectPath ?? null,
+      summary: payload.summary ?? existing?.summary ?? null,
+      meta: payload.meta ? { ...(existing?.meta || {}), ...payload.meta } : (existing?.meta || {}),
+      createdAt: existing?.createdAt || ts,
+      updatedAt: ts,
+    };
+    nativeRecords.set(taskId, record);
+    persistNative();
+    emitTaskEvent(existing ? 'task.updated' : 'task.started', record);
+    return { ok: true, task: record };
+  }
+
   return {
     start,
     list,
@@ -762,6 +789,7 @@ function createBackgroundTaskManager(options = {}) {
     dismiss,
     recheck,
     summary,
+    upsertExternalTask,
     restoreAtStartup,
     handleSuspend,
     handleResume,

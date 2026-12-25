@@ -4,6 +4,9 @@ const { AGENT_EVENTS } = require('./agent-events');
 const { assertSafeChildPath } = require('./worktree');
 const { isResolvedModelBinding } = require('./model-profiles');
 const { assistantContextPolicy } = require('./assistant-policy');
+const { createSubagentId, createBatchId } = require('./subagent-store');
+const { clampMaxDepth } = require('./subagent-capability-grant');
+const { resolvePendingLimit } = require('./worktree-state');
 
 const SUMMARY_MAX = 8 * 1024;
 const GOALS_MAX = 6;
@@ -34,7 +37,7 @@ function makeAbortedError() {
 function mergeSubagentFileChanges(parentArr, toolName, resultStr) {
   if (!Array.isArray(parentArr)) return parentArr;
   const name = String(toolName || '');
-  if (name !== 'spawn_implement') return parentArr;
+  if (name !== 'spawn_implement' && name !== 'spawn_implements') return parentArr;
 
   let parsed;
   try {
@@ -91,16 +94,16 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
   let idSeq = 0;
   function nextId() {
     idSeq += 1;
-    return `sa_${idSeq.toString(36)}_${Date.now().toString(36).slice(-4)}`;
+    return createSubagentId();
   }
 
   /** @type {Map<object, { active: number, wait: Array<() => void> }>} */
   const explorePools = new Map();
-  /** @type {Map<object, Promise<void>>} */
-  const implementTails = new Map();
+  /** @type {Map<object, { active: number, wait: Array<() => void> }>} */
+  const implementPools = new Map();
 
   function poolKey(ctx) {
-    return ctx; // per parent ctx object identity for this run
+    return ctx?.extensions?.poolKey || ctx; // share pool across derived childCtx for the same parent run
   }
 
   function getExplorePool(ctx) {
@@ -113,15 +116,29 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     return p;
   }
 
+  function getImplementPool(ctx) {
+    const key = poolKey(ctx);
+    let p = implementPools.get(key);
+    if (!p) {
+      p = { active: 0, wait: [] };
+      implementPools.set(key, p);
+    }
+    return p;
+  }
+
   function exploreLimit(ctx) {
     return clampInt(ctx?.settings?.exploreMaxParallel, 1, 3, 2);
   }
 
-  async function acquireExplore(ctx) {
-    const pool = getExplorePool(ctx);
-    const limit = exploreLimit(ctx);
+  function implementLimit(ctx) {
+    // Preserve legacy serialized behavior when implementMaxParallel is omitted.
+    if (ctx?.settings?.implementMaxParallel === undefined) return 1;
+    return clampInt(ctx.settings.implementMaxParallel, 1, 4, 2);
+  }
+
+  async function acquirePool(pool, limit, signal) {
     for (;;) {
-      if (ctx.signal?.aborted) throw makeAbortedError();
+      if (signal?.aborted) throw makeAbortedError();
       if (pool.active < limit) {
         pool.active += 1;
         return;
@@ -129,86 +146,49 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
       await new Promise((resolve, reject) => {
         const entry = { resolve, reject };
         pool.wait.push(entry);
-        if (ctx.signal) {
+        if (signal) {
           const onAbort = () => {
             const i = pool.wait.indexOf(entry);
             if (i >= 0) pool.wait.splice(i, 1);
             reject(makeAbortedError());
           };
           entry.onAbort = onAbort;
-          entry.signal = ctx.signal;
-          ctx.signal.addEventListener('abort', onAbort, { once: true });
+          entry.signal = signal;
+          signal.addEventListener('abort', onAbort, { once: true });
         }
       });
-      // Hand-off: releaser transferred the slot — already counted in active, do not ++ again
       return;
     }
   }
 
-  function releaseExplore(ctx) {
-    const pool = getExplorePool(ctx);
+  function releasePool(pool) {
     const next = pool.wait.shift();
     if (next) {
       if (next.signal && next.onAbort) {
         try { next.signal.removeEventListener('abort', next.onAbort); } catch { /* ignore */ }
       }
-      next.resolve(); // hand-off: keep active the same
+      next.resolve();
     } else {
       pool.active = Math.max(0, pool.active - 1);
     }
   }
 
+  async function acquireExplore(ctx) {
+    return acquirePool(getExplorePool(ctx), exploreLimit(ctx), ctx.signal);
+  }
+
+  function releaseExplore(ctx) {
+    releasePool(getExplorePool(ctx));
+  }
+
   async function withImplementLock(ctx, fn) {
-    const key = poolKey(ctx);
-    const prev = implementTails.get(key) || Promise.resolve();
-    let release;
-    const gate = new Promise((r) => { release = r; });
-    const tail = prev.then(() => gate, () => gate);
-    implementTails.set(key, tail);
-
-    // Wait for previous implement, but abort promptly if signal fires (same pattern as explore pool).
-    await new Promise((resolve, reject) => {
-      let settled = false;
-      /** @type {(() => void)|null} */
-      let onAbort = null;
-      const finish = (fnFinish) => {
-        if (settled) return;
-        settled = true;
-        if (ctx.signal && onAbort) {
-          try { ctx.signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
-        }
-        fnFinish();
-      };
-      onAbort = () => {
-        finish(() => {
-          release();
-          reject(makeAbortedError());
-        });
-      };
-      if (ctx.signal) {
-        if (ctx.signal.aborted) {
-          finish(() => {
-            release();
-            reject(makeAbortedError());
-          });
-          return;
-        }
-        ctx.signal.addEventListener('abort', onAbort, { once: true });
-      }
-      prev.then(
-        () => finish(() => resolve()),
-        () => finish(() => resolve())
-      );
-    });
-
-    if (ctx.signal?.aborted) {
-      release();
-      throw makeAbortedError();
-    }
+    const pool = getImplementPool(ctx);
+    const limit = implementLimit(ctx);
+    await acquirePool(pool, limit, ctx.signal);
     try {
       return await fn();
     } finally {
-      release();
+      releasePool(pool);
     }
   }
 
@@ -236,31 +216,38 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     }));
   }
 
-  function childSettings(parentSettings, maxTurns) {
+  function childSettings(parentSettings, maxTurns, capabilityGrant) {
+    const allowMcp = Boolean(capabilityGrant && Array.isArray(capabilityGrant.mcpTools) && capabilityGrant.mcpTools.length > 0 && parentSettings?.mcpEnabled);
+    const allowSkills = Boolean(capabilityGrant && Array.isArray(capabilityGrant.skills) && capabilityGrant.skills.length > 0 && parentSettings?.skillsEnabled !== false);
+    const allowSpawn = Boolean(capabilityGrant && capabilityGrant.allowSpawn === true && parentSettings?.subagentEnabled !== false);
     return {
       ...parentSettings,
       maxAgentTurns: maxTurns,
-      skillsEnabled: false,
+      skillsEnabled: allowSkills,
       terminalEnabled: false,
-      mcpEnabled: false,
-      subagentEnabled: false,
+      mcpEnabled: allowMcp,
+      subagentEnabled: allowSpawn,
       verifyBeforeDone: false,
       hooksEnabled: false,
       webEnabled: false,
     };
   }
 
-  function childExtensions(parentExt) {
+  function childExtensions(parentExt, capabilityGrant) {
     const childExt = { ...(parentExt || {}) };
-    delete childExt.mcpHub;
+    const allowMcp = Boolean(capabilityGrant && Array.isArray(capabilityGrant.mcpTools) && capabilityGrant.mcpTools.length > 0);
+    const allowSkills = Boolean(capabilityGrant && Array.isArray(capabilityGrant.skills) && capabilityGrant.skills.length > 0);
+    const allowSpawn = Boolean(capabilityGrant && capabilityGrant.allowSpawn === true);
+    if (!allowMcp) delete childExt.mcpHub;
     delete childExt.mcpOAuthManager;
-    delete childExt.subagentRuntime;
+    if (!allowSpawn) delete childExt.subagentRuntime;
     delete childExt.worktreeManager;
     delete childExt.toolRoute;
-    delete childExt.skillCatalog;
+    if (!allowSkills) delete childExt.skillCatalog;
     delete childExt.providerState;
     delete childExt.advertisedTools;
     delete childExt.contextPolicy;
+    if (capabilityGrant) childExt.capabilityGrant = capabilityGrant;
     return childExt;
   }
 
@@ -309,8 +296,21 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     };
   }
 
-  async function runChild(ctx, { kind, goal, maxTurns, batchId, childProject, childGate, worktreeHandle, subagentId: requestedId }) {
-    if (Number(ctx.subagentDepth) >= 1) {
+  async function runChild(ctx, {
+    kind,
+    goal,
+    messages: customMessages,
+    maxTurns,
+    batchId,
+    childProject,
+    childGate,
+    worktreeHandle,
+    subagentId: requestedId,
+    capabilityGrant = null,
+  }) {
+    const currentDepth = Math.max(0, Math.floor(Number(ctx.subagentDepth) || 0));
+    const maxDepth = clampMaxDepth(ctx.settings?.subagentMaxDepth);
+    if (currentDepth >= maxDepth) {
       return { ok: false, kind, error: '子 Agent 内禁止再次 spawn' };
     }
     const g = normalizeGoal(goal);
@@ -319,6 +319,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     }
     const turns = clampMaxTurns(kind, maxTurns);
     const subagentId = requestedId || nextId();
+    const nextDepth = currentDepth + 1;
     const t0 = Date.now();
 
     if (ctx.signal?.aborted) throw makeAbortedError();
@@ -347,7 +348,8 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     try {
       const modelBinding = modelBindingFor(ctx);
       let chatFn;
-      const extensions = childExtensions(ctx.extensions);
+      const effectiveGrant = capabilityGrant || ctx.extensions?.capabilityGrant || null;
+      const extensions = childExtensions(ctx.extensions, effectiveGrant);
       extensions.subagentId = subagentId;
       extensions.attribution = {
         ...(ctx.extensions?.attribution && typeof ctx.extensions.attribution === 'object' ? ctx.extensions.attribution : {}),
@@ -365,12 +367,15 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         extensions.modelBinding = modelBinding;
         extensions.projectBindingId = modelBinding.projectBindingId;
       }
+      const loopMessages = Array.isArray(customMessages) && customMessages.length > 0
+        ? customMessages
+        : [{ role: 'user', content: g }];
       const result = await runLoop({
         project: childProject || ctx.project,
         modelBinding,
         chatFn,
-        settings: childSettings(ctx.settings, turns),
-        messages: [{ role: 'user', content: g }],
+        settings: childSettings(ctx.settings, turns, effectiveGrant),
+        messages: loopMessages,
         gate: childGate || ctx.gate,
         onEvent: (ev) => {
           if (ev && typeof ev === 'object') {
@@ -380,7 +385,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         signal: ctx.signal,
         sessionKey: ctx.sessionKey,
         agentMode: 'agent',
-        subagentDepth: 1,
+        subagentDepth: nextDepth,
         subagentKind: kind,
         registry: ctx.registry,
         extensions,
@@ -394,6 +399,9 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
           stats: fc.stats,
         }))
         : [];
+      const budgetDelta = childBudget && typeof childBudget.getSnapshot === 'function'
+        ? childBudget.getSnapshot()
+        : (result.usage ? { tokens: Number(result.usage.totalTokens) || 0, cost: Number(result.usage.cost) || 0 } : null);
       const out = {
         ok: true,
         kind,
@@ -402,6 +410,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         turns: result.turns,
         terminalReason: result.terminalReason || 'completed',
         agentLog: slimLog(result.agentLog),
+        ...(budgetDelta ? { budgetDelta } : {}),
       };
       if (kind === 'implement' && !worktreeHandle) out.fileChanges = fileChanges;
 
@@ -433,7 +442,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         durationMs: Date.now() - t0,
         ...(batchId ? { batchId } : {}),
       });
-      if (err?.code === 'ABORTED') throw err;
+      if (err?.code === 'ABORTED' || err?.code === 'SUBAGENT_PAUSED') throw err;
       return { ok: false, kind, subagentId, error: msg, ...details };
     } finally {
       if (typeof releaseBudgetSlot === 'function') {
@@ -443,7 +452,9 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
   }
 
   function precheckChild(ctx, { kind, goal }) {
-    if (Number(ctx.subagentDepth) >= 1) {
+    const currentDepth = Math.max(0, Math.floor(Number(ctx.subagentDepth) || 0));
+    const maxDepth = clampMaxDepth(ctx.settings?.subagentMaxDepth);
+    if (currentDepth >= maxDepth) {
       return { ok: false, kind, error: '子 Agent 内禁止再次 spawn' };
     }
     const g = normalizeGoal(goal);
@@ -453,12 +464,12 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     return bindingPrecheck(ctx, kind);
   }
 
-  async function runExplore(ctx, { goal, maxTurns, batchId } = {}) {
+  async function runExplore(ctx, { goal, messages, maxTurns, batchId, subagentId, capabilityGrant } = {}) {
     const early = precheckChild(ctx, { kind: 'explore', goal });
     if (early) return early;
     await acquireExplore(ctx);
     try {
-      return await runChild(ctx, { kind: 'explore', goal, maxTurns, batchId });
+      return await runChild(ctx, { kind: 'explore', goal, messages, maxTurns, batchId, subagentId, capabilityGrant });
     } finally {
       releaseExplore(ctx);
     }
@@ -479,7 +490,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
   }
 
   async function runIsolatedImplement(ctx, {
-    goal, maxTurns, subagentId: requestedId, markerGoal, createWorktree,
+    goal, messages, maxTurns, subagentId: requestedId, batchId, capabilityGrant, markerGoal, createWorktree,
   } = {}) {
     const early = precheckChild(ctx, { kind: 'implement', goal });
     if (early) return early;
@@ -504,6 +515,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
         goal: String(markerGoal || goal || '').slice(0, 500),
         signal: ctx.signal,
         allowDirtyBase: ctx.settings?.worktreeAllowDirtyBase !== false,
+        pendingLimit: resolvePendingLimit(ctx.settings?.implementMaxParallel),
       });
       if (!created?.ok) return created || { ok: false, kind: 'implement', error: '隔离 worktree 创建失败' };
       const handle = created.handle;
@@ -515,7 +527,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
       let childResult;
       try {
         childResult = await runChild(ctx, {
-          kind: 'implement', goal, maxTurns,
+          kind: 'implement', goal, messages, maxTurns, batchId, capabilityGrant,
           childProject: child,
           childGate: gate,
           worktreeHandle: handle,
@@ -565,6 +577,44 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     return runIsolatedImplement(ctx, { goal, maxTurns, markerGoal: goal });
   }
 
+  async function runImplements(ctx, { tasks, maxTurns } = {}) {
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      return { ok: false, error: 'tasks 必须为非空数组', results: [] };
+    }
+    let truncated = false;
+    let list = tasks;
+    if (list.length > GOALS_MAX) {
+      list = list.slice(0, GOALS_MAX);
+      truncated = true;
+    }
+    const batchId = createBatchId();
+    const parallelCtx = {
+      ...ctx,
+      settings: {
+        ...(ctx?.settings || {}),
+        implementMaxParallel: clampInt(ctx?.settings?.implementMaxParallel, 1, 4, 2),
+      },
+    };
+    const results = await Promise.all(
+      list.map((item) => {
+        const spec = typeof item === 'string' ? { goal: item } : (item || {});
+        return runIsolatedImplement(parallelCtx, {
+          goal: spec.goal,
+          maxTurns: spec.maxTurns ?? maxTurns,
+          batchId,
+          markerGoal: spec.title || spec.goal,
+        });
+      })
+    );
+    return {
+      ok: results.every((r) => r && r.ok),
+      parallel: true,
+      batchId,
+      results,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
   async function runExplores(ctx, { goals, maxTurns } = {}) {
     if (!Array.isArray(goals)) {
       return { ok: false, error: 'goals 必须为数组', results: [] };
@@ -591,7 +641,7 @@ function createSubagentRuntime({ runLoop, worktreeManager } = {}) {
     };
   }
 
-  return { runExplore, runExplores, runImplement, runIsolatedImplement };
+  return { runExplore, runExplores, runImplement, runImplements, runIsolatedImplement };
 }
 
 module.exports = { createSubagentRuntime, mergeSubagentFileChanges };

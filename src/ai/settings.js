@@ -51,6 +51,12 @@ const DEFAULT_SETTINGS = {
   hooksEnabled: true,
   // Phase C.4
   exploreMaxParallel: 2, // Phase C.4; clamp 1..3 on load
+  // Phase E14 subagent multiturn, resume & parallel implement
+  implementMaxParallel: 2, // clamp 1..4
+  subagentMaxDepth: 1, // clamp 1..3; default 1 (no recursion)
+  subagentMaxTotalConcurrent: 4, // clamp 1..8
+  subagentMaxQueueSize: 16, // clamp 4..64
+  subagentRetentionDays: 14, // clamp 1..90
   // Phase D.1 session compact
   autoCompact: false, // send-time auto compact; manual by default
   compactKeepMessages: 24, // clamp 6..80
@@ -148,6 +154,17 @@ function clampFileCheckpointSettings(s) {
   s.fileCheckpointMaxFileBytes = clampInt(s.fileCheckpointMaxFileBytes, 256 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024);
   s.fileCheckpointRetentionDays = clampInt(s.fileCheckpointRetentionDays, 1, 180, 30);
   s.worktreeAllowDirtyBase = s.worktreeAllowDirtyBase !== false;
+  return s;
+}
+
+/** Phase E14: normalize subagent concurrency, depth, queue & retention settings in place. */
+function clampSubagentSettings(s) {
+  s.exploreMaxParallel = clampExploreMaxParallel(s.exploreMaxParallel);
+  s.implementMaxParallel = clampInt(s.implementMaxParallel, 1, 4, DEFAULT_SETTINGS.implementMaxParallel);
+  s.subagentMaxDepth = clampInt(s.subagentMaxDepth, 1, 3, DEFAULT_SETTINGS.subagentMaxDepth);
+  s.subagentMaxTotalConcurrent = clampInt(s.subagentMaxTotalConcurrent, 1, 8, DEFAULT_SETTINGS.subagentMaxTotalConcurrent);
+  s.subagentMaxQueueSize = clampInt(s.subagentMaxQueueSize, 4, 64, DEFAULT_SETTINGS.subagentMaxQueueSize);
+  s.subagentRetentionDays = clampInt(s.subagentRetentionDays, 1, 90, DEFAULT_SETTINGS.subagentRetentionDays);
   return s;
 }
 
@@ -529,7 +546,7 @@ function clampPtySettings(s) {
 }
 
 function normalizeSettings(settings) {
-  settings.exploreMaxParallel = clampExploreMaxParallel(settings.exploreMaxParallel);
+  clampSubagentSettings(settings);
   // Only main-owned disk snapshots and picker-validated IPC data can grant roots.
   settings.mcpServers = sanitizeMcpServers(settings.mcpServers, { allowRootPaths: true });
   settings.modelCredentialCleanup = normalizeCleanupJournal(settings.modelCredentialCleanup);

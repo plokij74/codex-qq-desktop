@@ -90,6 +90,7 @@
               <button type="button" class="ghost-btn" id="btn-compact" title="把更早的消息压缩成一条摘要（运行中将排队在安全边界执行）">压缩</button>
               <button type="button" class="ghost-btn" id="btn-compact-archives" title="查看与恢复当前会话的压缩归档">归档</button>
               <button type="button" class="ghost-btn" id="btn-file-checkpoints" title="查看文件检查点与一键撤回/重做">撤回点</button>
+              <button type="button" class="ghost-btn" id="btn-subagents" title="查看持久化子 Agent、恢复与并行合并计划">子 Agent</button>
               <button type="button" class="ghost-btn" id="btn-export" title="导出为 Markdown">导出</button>
               <button type="button" class="ghost-btn" id="btn-export-json" title="导出为 JSON v2">导出 JSON</button>
               <button type="button" class="ghost-btn" id="btn-export-bundle" title="受控导出会话及附件包（需二次确认）">导出附件包</button>
@@ -518,6 +519,13 @@
       <div class="modal-actions" id="e13-modal-actions"></div>
     </div>
   </div>
+  <div id="e14-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="子 Agent 与并行合并">
+    <div class="modal-card e14-modal-card">
+      <div class="modal-head"><strong id="e14-modal-title">子 Agent 与并行合并</strong></div>
+      <div class="modal-body" id="e14-modal-body"></div>
+      <div class="modal-actions" id="e14-modal-actions"></div>
+    </div>
+  </div>
   <div id="ctx-menu" class="ctx-menu hidden"></div>
   <div id="ci-watch-inbox" class="ci-watch-inbox hidden" role="dialog" aria-label="CI 跟踪结果"></div>
   <div id="toast" class="toast hidden"></div>
@@ -540,6 +548,7 @@
   <script src="e11-usage-budget-ui.js"></script>
   <script src="e12-session-tools-ui.js"></script>
   <script src="e13-checkpoint-apply-ui.js"></script>
+  <script src="e14-subagent-ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

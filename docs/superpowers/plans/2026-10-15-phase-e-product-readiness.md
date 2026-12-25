@@ -257,6 +257,8 @@ PTY、OS 隔离、语义索引、子 Agent 续跑、会话导入、回滚、运�
 
 ## E14：子 Agent 多轮通信、续跑与并行实现
 
+设计规格见 [E14 spec](<../specs/2026-12-25-phase-e14-subagent-multiturn-resume-parallel-implement-design.md>)。实施计划见 [E14 plan](<2026-12-25-phase-e14-subagent-multiturn-resume-parallel-implement.md>)。（纯文档设计阶段，尚未实施代码或运行 E14 测试）。
+
 前置：E10、E11、E12、E13。
 
 - 在已有 explore/implement 上增加稳定子 Agent 身份、任务上下文、发送消息、继续对话、暂停/取消/恢复与结果归属。

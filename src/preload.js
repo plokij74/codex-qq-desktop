@@ -540,4 +540,26 @@ contextBridge.exposeInMainWorld('codex', {
       return () => ipcRenderer.removeListener('checkpoint:event', listener);
     },
   }),
+  // Phase E14: Persistent multi-turn subagents frozen namespace (isolated subagent:event channel)
+  subagents: Object.freeze({
+    list: (payload = {}) => ipcRenderer.invoke('subagent:list', payload || {}),
+    get: (payload = {}) => ipcRenderer.invoke('subagent:get', payload || {}),
+    spawn: (payload = {}) => ipcRenderer.invoke('subagent:spawn', payload || {}),
+    sendMessage: (payload = {}) => ipcRenderer.invoke('subagent:send-message', payload || {}),
+    pause: (payload = {}) => ipcRenderer.invoke('subagent:pause', payload || {}),
+    cancel: (payload = {}) => ipcRenderer.invoke('subagent:cancel', payload || {}),
+    preflightResume: (payload = {}) => ipcRenderer.invoke('subagent:preflight-resume', payload || {}),
+    resume: (payload = {}) => ipcRenderer.invoke('subagent:resume', payload || {}),
+    claim: (payload = {}) => ipcRenderer.invoke('subagent:claim', payload || {}),
+    listBatches: (payload = {}) => ipcRenderer.invoke('subagent:batch:list', payload || {}),
+    getBatch: (payload = {}) => ipcRenderer.invoke('subagent:batch:get', payload || {}),
+    mergePlan: (payload = {}) => ipcRenderer.invoke('subagent:batch:merge-plan', payload || {}),
+    applyMergePlan: (payload = {}) => ipcRenderer.invoke('subagent:batch:apply-plan', payload || {}),
+    prune: (payload = {}) => ipcRenderer.invoke('subagent:prune', payload || {}),
+    onEvent: (cb) => {
+      const listener = (_e, data) => cb(data);
+      ipcRenderer.on('subagent:event', listener);
+      return () => ipcRenderer.removeListener('subagent:event', listener);
+    },
+  }),
 });

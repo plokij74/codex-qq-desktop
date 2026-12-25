@@ -6,6 +6,15 @@ const SHA256_RE = /^[a-f0-9]{64}$/i;
 
 const MARKER_VERSION = 6;
 const PENDING_LIMIT = 3;
+const PENDING_LIMIT_MAX = 8;
+
+function resolvePendingLimit(implementMaxParallel) {
+  const n = Number(implementMaxParallel);
+  if (!Number.isFinite(n) || n <= 1) return PENDING_LIMIT;
+  const clamped = Math.max(1, Math.min(4, Math.floor(n)));
+  return Math.min(PENDING_LIMIT_MAX, Math.max(PENDING_LIMIT, clamped * 2));
+}
+
 const PATCH_MAX_BYTES = 16 * 1024 * 1024;
 const FILE_SUMMARY_LIMIT = 200;
 const GOAL_MAX = 2000;
@@ -468,6 +477,8 @@ function countUnresolved(markers) {
 module.exports = {
   MARKER_VERSION,
   PENDING_LIMIT,
+  PENDING_LIMIT_MAX,
+  resolvePendingLimit,
   PATCH_MAX_BYTES,
   FILE_SUMMARY_LIMIT,
   GOAL_MAX,

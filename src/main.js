@@ -157,6 +157,9 @@ const { createCheckpointIpcHandlers } = require('./ai/checkpoint-ipc');
 const { createEngineeringIpcHandlers } = require('./ai/engineering-ipc');
 const { createCiWatchNotifier } = require('./ai/ci-watch-notifications');
 const { createSubagentRuntime } = require('./ai/subagent-runtime');
+const { createSubagentStore } = require('./ai/subagent-store');
+const { createSubagentCoordinator } = require('./ai/subagent-coordinator');
+const { registerSubagentIpc } = require('./ai/subagent-ipc');
 const { projectKey, canonicalProjectPath } = require('./ai/project-index');
 const {
   usageFilePath,
@@ -3044,6 +3047,7 @@ async function executeAcceptedChat(event, payload, opts, lease) {
       createBoundChat: (kind, callOptions = {}) => boundModelChat(modelBinding, settings, { kind, signal: callOptions.signal || signal, onUsage: callOptions.onUsage || emit, operationBudget: lease.operationBudget }),
       userDataPath: userDataPath(),
       worktreeManager,
+      subagentCoordinator: getSubagentCoordinator(project?.path),
       mcpOAuthManager: getMcpOAuthManager(),
       mcpSessionManager: getMcpSessionManager(),
       mcpTaskManager: taskManager,
@@ -3995,3 +3999,58 @@ ipcMain.handle('session:checkpoint:resume', async (_event, payload = {}) => (
 ipcMain.handle('session:checkpoint:dismiss', async (_event, payload = {}) => (
   getSessionLifecycleController().handleCheckpointDismiss(payload || {})
 ));
+
+// Phase E14: Persistent multi-turn subagent coordinator & IPC
+const subagentCoordinators = new Map();
+
+function broadcastSubagentEvent(envelope) {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+        safeSend(win.webContents, 'subagent:event', envelope);
+      }
+    }
+  } catch { /* ignore broadcast failures during shutdown */ }
+}
+
+function getSubagentCoordinator(projectRoot = '') {
+  const key = String(projectRoot || '').trim();
+  if (subagentCoordinators.has(key)) return subagentCoordinators.get(key);
+  const store = createSubagentStore({
+    projectRoot: key,
+    userDataPath: userDataPath(),
+  });
+  const coord = createSubagentCoordinator({
+    store,
+    runtime: subagentRuntime,
+    worktreeManager,
+    backgroundTaskManager: getBackgroundTaskManager(),
+  });
+  try { coord.hydrateOnStartup(); } catch { /* non-fatal */ }
+  subagentCoordinators.set(key, coord);
+  return coord;
+}
+
+registerSubagentIpc({
+  ipcMain,
+  getCoordinator: (payload = {}) => getSubagentCoordinator(payload?.projectPath || payload?.project?.path || ''),
+  getWorktreeManager: () => worktreeManager,
+  buildExecutionContext: async (_event, payload = {}) => {
+    const settings = modelSettings();
+    const projectPath = String(payload?.projectPath || payload?.project?.path || '').trim();
+    const project = projectPath ? { path: projectPath } : null;
+    return {
+      sessionKey: String(payload?.sessionId || 'subagent-ipc'),
+      agentMode: 'agent',
+      settings,
+      project,
+      extensions: {
+        userDataPath: userDataPath(),
+        worktreeManager,
+        subagentRuntime,
+        subagentCoordinator: getSubagentCoordinator(projectPath),
+      },
+    };
+  },
+  broadcast: (_channel, ev) => broadcastSubagentEvent(ev),
+});
